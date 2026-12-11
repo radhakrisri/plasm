@@ -102,7 +102,9 @@ class GGUFFile:
             for _ in range(tensor_count):
                 name = self._read_string(f)
                 n_dims, = struct.unpack("<I", f.read(4))
-                dims = list(struct.unpack("<" + "I" * n_dims, f.read(4 * n_dims)))
+                # GGUF v3 stores dims as u64 (verified against real
+                # Qwen4-35B-A3B-UD-Q4_K_M shards on the strix hosts).
+                dims = list(struct.unpack("<" + "Q" * n_dims, f.read(8 * n_dims)))
                 type_id, offset = struct.unpack("<IQ", f.read(12))
                 self.tensors.append(Tensor(name, dims, type_id, offset))
 
