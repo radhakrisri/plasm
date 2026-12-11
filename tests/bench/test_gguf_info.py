@@ -137,3 +137,46 @@ class TypeTableTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class IQTypeTableTest(unittest.TestCase):
+    """IQ block sizes mirror ggml-common.h static_asserts (QK_K=256)."""
+
+    def test_iq4_xs_block_layout(self):
+        self.assertEqual(gguf_info.block_size(23), 256)
+        self.assertEqual(gguf_info.type_size(23), 136)  # 4.25 bpw
+        self.assertEqual(gguf_info.tensor_nbytes(23, [256]), 136)
+        self.assertEqual(gguf_info.tensor_nbytes(23, [512]), 272)
+
+    def test_iq4_nl_block_layout(self):
+        self.assertEqual(gguf_info.block_size(20), 32)
+        self.assertEqual(gguf_info.type_size(20), 18)
+
+    def test_other_iq_sizes(self):
+        for gid, (bsz, tsz) in {
+            16: (256, 66), 17: (256, 74), 18: (256, 98), 19: (256, 50),
+            21: (256, 110), 22: (256, 82), 29: (256, 56),
+        }.items():
+            self.assertEqual(gguf_info.block_size(gid), bsz, gid)
+            self.assertEqual(gguf_info.type_size(gid), tsz, gid)
+
+
+class MergeSplitShardsTest(unittest.TestCase):
+    """Split GGUF shards each list a subset of the tensor table."""
+
+    def test_merge_disjoint_tensors(self):
+        a = build_gguf_file([kv_str("general.architecture", "t")],
+                            [tensor_info("blk.0.attn_q.weight", 1, [8, 8])])
+        b = build_gguf_file([kv_str("general.architecture", "t")],
+                            [tensor_info("blk.0.ffn_up.weight", 1, [8, 8])])
+        m = gguf_info.merge_ggufs(gguf_info.parse_gguf(a), gguf_info.parse_gguf(b))
+        names = sorted(t.name for t in m.tensors)
+        self.assertEqual(names, ["blk.0.attn_q.weight", "blk.0.ffn_up.weight"])
+
+    def test_merge_first_wins_on_overlap(self):
+        a = build_gguf_file([kv_str("general.architecture", "t")],
+                            [tensor_info("blk.0.attn_q.weight", 1, [8, 8])])
+        b = build_gguf_file([kv_str("general.architecture", "t")],
+                            [tensor_info("blk.0.attn_q.weight", 0, [8, 8])])
+        m = gguf_info.merge_ggufs(gguf_info.parse_gguf(a), gguf_info.parse_gguf(b))
+        self.assertEqual(len(m.tensors), 1)
+        self.assertEqual(m.tensors[0].gtype, 1)  # shard 1 (first) wins

@@ -27,6 +27,15 @@ TYPE_BY_NAME: Dict[str, Tuple[int, int, int]] = {
     "Q4_K": (12, 256, 144),
     "Q5_K": (13, 256, 176),
     "Q6_K": (14, 256, 210),
+    "IQ2_XXS": (16, 256, 66),
+    "IQ2_XS": (17, 256, 74),
+    "IQ3_XXS": (18, 256, 98),
+    "IQ1_S": (19, 256, 50),
+    "IQ4_NL": (20, 32, 18),
+    "IQ3_S": (21, 256, 110),
+    "IQ2_S": (22, 256, 82),
+    "IQ4_XS": (23, 256, 136),
+    "IQ1_M": (29, 256, 56),
     "BF16": (30, 1, 2),
 }
 TYPE_BY_ID: Dict[int, Tuple[str, int, int]] = {
@@ -74,6 +83,21 @@ class GGUF:
     version: int
     metadata: Dict[str, object] = field(default_factory=dict)
     tensors: List[Tensor] = field(default_factory=list)
+
+
+def merge_ggufs(*gs: "GGUF") -> "GGUF":
+    """Merge split-GGUF shards: metadata from the first file, tensor table
+    unioned by name with the first file winning on duplicates."""
+    if not gs:
+        raise GGUFError("merge_ggufs needs at least one file")
+    seen: Dict[str, Tensor] = {}
+    order: List[str] = []
+    for g in gs:
+        for t in g.tensors:
+            if t.name not in seen:
+                seen[t.name] = t
+                order.append(t.name)
+    return GGUF(gs[0].version, dict(gs[0].metadata), [seen[n] for n in order])
 
 
 def block_size(gtype: int) -> int:

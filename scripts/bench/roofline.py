@@ -217,7 +217,8 @@ def batch_ceiling_tps(
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--gguf", required=True, help="path to a GGUF shard")
+    ap.add_argument("--gguf", required=True, action="append",
+                    help="path to a GGUF shard (repeat for split models)")
     ap.add_argument("--bandwidth-gbs", type=float, help="measured read bandwidth, GB/s (1e9)")
     ap.add_argument("--bandwidth-gibs", type=float, help="measured read bandwidth, GiB/s (2^30)")
     ap.add_argument("--json", action="store_true")
@@ -227,7 +228,8 @@ def main(argv=None):
                     help="fraction of independent routing (1.0 = union bound)")
     args = ap.parse_args(argv)
 
-    info = analyze(gguf_info.parse_path(args.gguf))
+    info = analyze(gguf_info.merge_ggufs(
+        *[gguf_info.parse_path(p) for p in args.gguf]))
     d = info.__dict__
     d["active_bytes_per_token"] = info.active_bytes_per_token
     if args.bandwidth_gbs or args.bandwidth_gibs:
