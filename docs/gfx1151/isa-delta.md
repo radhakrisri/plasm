@@ -28,18 +28,15 @@ that is called out explicitly, because those differences are what S5 must design
    strix-1, ROCm LLVM 24.0.0git). `wrap_amdgpu_elf()` currently hardcodes `0x4E`;
    it should take the arch as a parameter. `llvm-objdump -d --mcpu=gfx1151`
    verifies gfx1151 code the same way it verifies gfx1201 today.
-3. **Wave32 is the hinge question, and the news is good but unproven end-to-end.**
-   KFD on the strix hosts reports **`Wavefront Size: 32`** for gfx1151 (rocminfo,
-   see §5), i.e. the hardware/KFD supports wave32 dispatch, and the HSA descriptor
-   bit `ENABLE_WAVEFRONT_SIZE32` is architecturally defined for GFX10–GFX11
-   ([AMDGPUUsage, Kernel Descriptor](https://llvm.org/docs/AMDGPUUsage.html)).
-   LLVM's compiler still defaults gfx11 to wave64 and never emits wave32 code for
-   it, so no upstream toolchain path validates our wave32 kernels on gfx1151.
-   **First task for S5: dispatch one trivial wave32 kernel through `/dev/kfd` on
-   strix-1 and confirm execution semantics** (lane count, `s_waitcnt` behaviour).
-   If wave32 works, the VGPR granularity in the descriptor stays `(vgprs-1)/8`
-   (same as gfx12 wave32); if not, everything becomes wave64 and the port is a
-   rewrite, not a port.
+3. **Wave32 is supported and is LLVM's default for gfx1151.** KFD on the strix
+   hosts reports **`Wavefront Size: 32`** for gfx1151 (rocminfo, see §5), and LLVM
+   compiles gfx1151 kernels as wave32 by default: on strix-1,
+   `clang -x c -target amdgcn-amd-amdhsa -mcpu=gfx1151 -nogpulib` emits code-object
+   metadata `.wavefront_size: 32` (RDNA/gfx10+ default; HIP on RDNA is wave32).
+   So the upstream toolchain does produce and validate wave32 code for this target.
+   The VGPR granularity in the descriptor stays `(vgprs-1)/8` (same as gfx12
+   wave32). What is still unproven is only our own hand-built descriptor + PM4
+   dispatch path end-to-end (S2, #5).
 4. **Riskiest kernels** (highest rework, see §6): the INT8-WMMA qwen4-exl3 family
    and the FP8-WMMA qwen4-dflash2 / dflash-fp4 kernels. gfx1151 has **no FP8 WMMA
    at all** and its iu8 WMMA uses a **different fragment layout** than gfx12.
@@ -271,10 +268,10 @@ Identical on both (`s_endpgm` `0xBFB00000`, `s_sleep` `0xBFBF0083`-class).
 | field | gfx1201 (current) | gfx1151 | evidence |
 |---|---|---|---|
 | ELF `e_flags` | `0x4E` (GFX1201) | **`0x4A`** (GFX1151) | [AMDGPUUsage e_flags table](https://llvm.org/docs/AMDGPUUsage.html); `llvm-readelf -h` on strix-1 |
-| wave32 | `kernel_code_properties` bit `0x0400` + descriptor `ENABLE_WAVEFRONT_SIZE32` | bit is architecturally defined for GFX10–GFX11; **KFD reports `Wavefront Size: 32`** for gfx1151, but LLVM never emits wave32 for gfx11 → dispatch test required (S5 first task) | rocminfo strix-1 (§5.3); AMDGPUUsage "compute_pgm_rsrc1/ENABLE_WAVEFRONT_SIZE32" |
+| wave32 | `kernel_code_properties` bit `0x0400` + descriptor `ENABLE_WAVEFRONT_SIZE32` | bit is architecturally defined for GFX10–GFX11; **KFD reports `Wavefront Size: 32`** for gfx1151, and LLVM emits wave32 by default (`.wavefront_size: 32`); formerly noted here as: LLVM never emits wave32 for gfx11 → dispatch test required (S5 first task) | rocminfo strix-1 (§5.3); AMDGPUUsage "compute_pgm_rsrc1/ENABLE_WAVEFRONT_SIZE32" |
 | RSRC1 VGPR field | `(vgprs-1)/8` (wave32 granularity 8) | same formula **if** wave32 dispatch works; granularity 4 (`(vgprs-1)/4`) if wave64 | AMDGPUUsage "GRANULATED_WORKITEM_VGPR_COUNT": GFX10–GFX12 wave32 → /8, wave64 → /4 |
 | RSRC1 SGPR field | 0 (128 SGPRs always allocated) | identical (reserved, must be 0 on GFX10–GFX12) | AMDGPUUsage "GRANULATED_WAVEFRONT_SGPR_COUNT" |
-| RSRC2 | `0x04 \| TGID_X_EN(0x80)` | gfx12 bit layout ≠ gfx10/11 layout; re-derive from gfx11 ISA doc (user-SGPR count bits sit at [5:1] on gfx10/11) — **open question for S5** | AMDGPUUsage compute_pgm_rsrc2 tables |
+| RSRC2 | `0x04 \| TGID_X_EN(0x80)` | gfx12 bit layout ≠ gfx10/11 layout; re-derive from gfx11 ISA doc (user-SGPR count bits sit at [5:1] on gfx10/11). Note: LLVM's own gfx1151 descriptor for a trivial kernel is also RSRC2=0x84, RSRC3=0x10 (S2, #5) — **confirm per kernel in S5** | AMDGPUUsage compute_pgm_rsrc2 tables |
 | RSRC3 | `0x10` (gfx12 INST_PREF_SIZE/GLG_EN layout) | gfx10–GFX11 RSRC3 has a different layout (pred levels etc.) — re-derive, likely 0 | AMDGPUUsage "compute_pgm_rsrc3 for GFX10-GFX11" vs "for GFX12" |
 | tgid_x source | `S_TTMP9` (gfx12 architected workgroup_id_x, `rsrc2_extra` 0x80) | gfx11 system-register map differs (gfx10/11 tgid regs are not TTMP9) — **open question for S5**; alternative: read tgid via user-SGPR dispatch ptr | LLVM SI system registers; AMDGPUUsage "Initial Kernel Execution State" |
 | LDS granularity | `roundup(lds/(128*4))` = 512 B | identical (GFX7–GFX12) | AMDGPUUsage GRANULATED_LDS_SIZE |
@@ -341,15 +338,15 @@ Sizes are S/M/L for the *kernel-code* delta only; S5 owns the design.
 | baremetal | **M** | 2k invocations mirroring exl3/dflash2 decode kernels; same WMMA/global deltas, plus UEFI host driver untouched | `amd_qwen4_exl3_int8*.inc` |
 
 Cross-cutting: every family needs the waitcnt/barrier/global-memory rework;
-the wave32 dispatch question (§5.1) gates all estimates — if wave32 dispatch is
-not viable on gfx1151, every size becomes "rewrite".
+wave32 is LLVM's default for gfx1151 (§1.3), so the estimates assume wave32; the
+remaining gate is our own descriptor + PM4 dispatch path (S2, #5).
 
 ## 7. Open questions for S5 (#21)
 
 1. **Wave32 dispatch on gfx1151**: does a wave32 descriptor (`ENABLE_WAVEFRONT_SIZE32`=1,
    `kernel_code_properties` 0x0408) actually execute as 32 lanes on strix-1?
-   KFD says wave size 32 is supported; no upstream toolchain validates it.
-   Test first — everything else follows.
+   KFD reports wave size 32 and LLVM defaults gfx1151 to wave32, so this is
+   expected to work; S2 (#5) confirms it end-to-end with our own PM4 path.
 2. gfx11 RSRC2 bit layout for TGID_X_EN / user-SGPR count, and where tgid_x lives
    (gfx11 system regs vs dispatch-ptr user SGPRs).
 3. gfx1151 RSRC3 fields worth setting (prefetch, priority).
