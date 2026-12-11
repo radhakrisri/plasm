@@ -106,107 +106,79 @@
 %endmacro
 
 ; ============================================================================
-; Global memory - 64-bit V_MUBUF (isa-delta 4.4)
+; Global memory - 64-bit V_MUBUF, "off" form (isa-delta 4.4, design 6.2)
 ;
-; llvm-mc operand order (mirrored by the macros; confirmed against clang
-; output for `p[i] = v` on gfx1151):
-;   global_load_bXX   vdst,   vaddr, s[saddr:saddr+1] [, offset:off]
-;   global_store_bXX  vaddr,  vdata, s[saddr:saddr+1] [, offset:off]
-; NOTE: store takes the ADDRESS first, the DATA second (same order as the
-; gfx12 R4_GLOBAL_STORE_B32 macro - ported kernels keep their call sites).
-; The saddr operand is the SGPR-pair resource handle and is REQUIRED on
-; gfx11 (unlike gfx12, where saddr is an optional fast-path extra operand).
-; off is a 13-bit signed value: -4096..4095. Pair-register operands
-; (v[5:6] etc.) are given by their base register.
+; Per design 6, the gfx1151 global macros take NO saddr operand: the address
+; is a full 64-bit VGPR pair v[addr:addr+1] and the resource field is
+; S_NULL (0x7C). This is the form clang emits for flat-pointer access on
+; gfx1151 (ground truth: clang -mcpu=gfx1151 for `p[i] = v` emits
+; `global_store_b32 v[addr:addr+1], vdata, off`). The gfx12
+; saddr/resource-descriptor form is OUT OF SCOPE (design 6.5), so macro
+; arity drops from gfx12's 4 to 3 and call sites must be updated - that is
+; intended.
+;
+; llvm-mc syntax (mirrored by the macros):
+;   global_load_bXX   vdst, v[addr:addr+1], off [, offset:off]
+;   global_store_bXX  v[addr:addr+1], vdata, off [, offset:off]
+; Store takes the ADDRESS first, the DATA second (matches clang and the
+; gfx12 R4_GLOBAL_STORE_B32 call sites). off is a 13-bit signed value:
+; -4096..4095. Pair-register operands are given by their base register
+; (v[5:6] -> 5).
 ;
 ; Encoding (dword 0 is little-endian in the file):
 ;   dw0 = 0xDC000000 | (opbase << 16) | (off & 0x1FFF)
-;   dw1 = (vdst  << 24) | (saddr << 16) | vaddr          (load)
-;   dw1 = (saddr << 16) | (vaddr <<  8) | vdata          (store)
+;   dw1 = (vdst  << 24) | (S_NULL << 16) | vaddr      (load)
+;   dw1 = (S_NULL << 16) | (vdata <<  8) | vaddr      (store)
 ; opbase: load u8=0x42 i8=0x46 u16=0x4A b32=0x52 b64=0x56 b128=0x5E;
 ;         store b32=0x6A b64=0x6E b128=0x76.
-;
-; The "off" form (what clang emits for pointer arithmetic without a
-; resource descriptor) is the SAME encoding with saddr = S_NULL (0x7C)
-; and a 64-bit VGPR-pair address v[addr:addr+1]; the vaddr field holds
-; the pair base:
-;   global_load_bXX   vdst, v[addr:addr+1], off [, offset:off]
-;   global_store_bXX  v[addr:addr+1], vdata, off [, offset:off]
 ; ============================================================================
 
-; internal: shared load/store cores (opbase passed as last argument)
-%macro _R11_GLOAD 5            ; vdst, vaddr, saddr, off, opbase
-    dd (0xDC000000 | ((%5) << 16) | ((%4) & 0x1FFF))
-    dd ((((%1) & 0xFF) << 24) | (((%3) & 0xFF) << 16) | ((%2) & 0xFF))
+; internal: shared load/store cores (off form: resource field = S_NULL)
+%macro _R11_GLOAD 4            ; vdst, vaddr (pair base), off, opbase
+    dd (0xDC000000 | ((%4) << 16) | ((%3) & 0x1FFF))
+    dd ((((%1) & 0xFF) << 24) | (S_NULL << 16) | ((%2) & 0xFF))
 %endmacro
 
-%macro _R11_GSTORE 5           ; vaddr, vdata, saddr, off, opbase
-    dd (0xDC000000 | ((%5) << 16) | ((%4) & 0x1FFF))
-    dd ((((%3) & 0xFF) << 16) | (((%2) & 0xFF) << 8) | ((%1) & 0xFF))
+%macro _R11_GSTORE 4           ; vaddr (pair base), vdata, off, opbase
+    dd (0xDC000000 | ((%4) << 16) | ((%3) & 0x1FFF))
+    dd ((S_NULL << 16) | (((%2) & 0xFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
-; --- saddr form -------------------------------------------------------------
-%macro R11_GLOBAL_LOAD_U8 4    ; vdst, vaddr, saddr, off
-    _R11_GLOAD %1, %2, %3, %4, 0x42
+; --- loads: (vdst, vaddr pair base, off) ------------------------------------
+%macro R11_GLOBAL_LOAD_U8 3
+    _R11_GLOAD %1, %2, %3, 0x42
 %endmacro
 
-%macro R11_GLOBAL_LOAD_I8 4    ; vdst, vaddr, saddr, off
-    _R11_GLOAD %1, %2, %3, %4, 0x46
+%macro R11_GLOBAL_LOAD_I8 3
+    _R11_GLOAD %1, %2, %3, 0x46
 %endmacro
 
-%macro R11_GLOBAL_LOAD_U16 4   ; vdst, vaddr, saddr, off
-    _R11_GLOAD %1, %2, %3, %4, 0x4A
+%macro R11_GLOBAL_LOAD_U16 3
+    _R11_GLOAD %1, %2, %3, 0x4A
 %endmacro
 
-; global_load_b32 vdst, vaddr, saddr, off
-%macro R11_GLOBAL_LOAD_B32 4
-    _R11_GLOAD %1, %2, %3, %4, 0x52
+; global_load_b32 vdst, v[addr:addr+1], off
+%macro R11_GLOBAL_LOAD_B32 3
+    _R11_GLOAD %1, %2, %3, 0x52
 %endmacro
 
-%macro R11_GLOBAL_LOAD_B64 4   ; vdst = pair base (v[5:6] -> 5)
-    _R11_GLOAD %1, %2, %3, %4, 0x56
+%macro R11_GLOBAL_LOAD_B64 3   ; vdst = pair base (v[5:6] -> 5)
+    _R11_GLOAD %1, %2, %3, 0x56
 %endmacro
 
-%macro R11_GLOBAL_LOAD_B128 4  ; vdst = 4-reg group base
-    _R11_GLOAD %1, %2, %3, %4, 0x5E
+%macro R11_GLOBAL_LOAD_B128 3  ; vdst = 4-reg group base
+    _R11_GLOAD %1, %2, %3, 0x5E
 %endmacro
 
-; global_store_b32 vaddr, vdata, saddr, off  (address FIRST, data second)
-%macro R11_GLOBAL_STORE_B32 4
-    _R11_GSTORE %1, %2, %3, %4, 0x6A
+; --- stores: (vaddr pair base, vdata, off) - address FIRST, data second -----
+%macro R11_GLOBAL_STORE_B32 3
+    _R11_GSTORE %1, %2, %3, 0x6A
 %endmacro
 
-%macro R11_GLOBAL_STORE_B64 4  ; vaddr = pair base; vdata = 2-reg base
-    _R11_GSTORE %1, %2, %3, %4, 0x6E
+%macro R11_GLOBAL_STORE_B64 3  ; vaddr = pair base; vdata = 2-reg base
+    _R11_GSTORE %1, %2, %3, 0x6E
 %endmacro
 
-%macro R11_GLOBAL_STORE_B128 4 ; vaddr = pair base; vdata = 4-reg base
-    _R11_GSTORE %1, %2, %3, %4, 0x76
-%endmacro
-
-; --- "off" form: 64-bit VGPR-pair address, S_NULL resource ------------------
-; Same encoding as the saddr form with saddr = S_NULL; the vaddr operand
-; is the base of an implicit 64-bit VGPR pair.
-%macro R11_GLOBAL_LOAD_B32_OFF 3   ; vdst, vaddr_pair_base, off
-    _R11_GLOAD %1, %2, S_NULL, %3, 0x52
-%endmacro
-
-%macro R11_GLOBAL_LOAD_B64_OFF 3   ; vdst = pair base, vaddr_pair_base, off
-    _R11_GLOAD %1, %2, S_NULL, %3, 0x56
-%endmacro
-
-%macro R11_GLOBAL_LOAD_B128_OFF 3
-    _R11_GLOAD %1, %2, S_NULL, %3, 0x5E
-%endmacro
-
-%macro R11_GLOBAL_STORE_B32_OFF 3  ; vaddr_pair_base, vdata, off
-    _R11_GSTORE %1, %2, S_NULL, %3, 0x6A
-%endmacro
-
-%macro R11_GLOBAL_STORE_B64_OFF 3  ; vaddr_pair_base, vdata = 2-reg base, off
-    _R11_GSTORE %1, %2, S_NULL, %3, 0x6E
-%endmacro
-
-%macro R11_GLOBAL_STORE_B128_OFF 3
-    _R11_GSTORE %1, %2, S_NULL, %3, 0x76
+%macro R11_GLOBAL_STORE_B128 3 ; vaddr = pair base; vdata = 4-reg base
+    _R11_GSTORE %1, %2, %3, 0x76
 %endmacro
