@@ -7,6 +7,7 @@
 #
 # Usage:
 #   scripts/bench/upstream-pr2/run.sh <command...>
+#   cat myscript.sh | scripts/bench/upstream-pr2/run.sh   # script via stdin
 #
 # Examples (workdir inside the container is /opt/plasm/kernels/gfx1151):
 #   scripts/bench/upstream-pr2/run.sh ./build/kfd_smoke
@@ -22,7 +23,13 @@ set -euo pipefail
 
 IMAGE="${S7_PR2_IMAGE:-localhost/s7-pr2-bench:latest}"
 
-exec flock /srv/plasm/gpu.lock podman run --rm \
+# With no command, read a script from stdin (the image ENTRYPOINT is
+# `bash -c`, which needs a command string; `exec bash` then consumes stdin).
+if [ $# -eq 0 ]; then
+    set -- 'exec bash'
+fi
+
+exec flock /srv/plasm/gpu.lock podman run --rm -i \
     --device /dev/kfd \
     --device /dev/dri \
     --group-add keep-groups \
