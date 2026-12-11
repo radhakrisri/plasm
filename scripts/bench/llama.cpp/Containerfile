@@ -1,0 +1,34 @@
+# S3 performance baseline: llama.cpp HIP build for gfx1151 (Strix Halo).
+#
+# Owner decision (2026-12): build and run llama.cpp in a rootless Podman
+# container; nothing is installed on the host. Base image is pinned to the
+# ROCm 10.1 dev image, matching the host's ROCm 10.1 runtime; the exact
+# image digest is recorded in docs/gfx1151/baseline.md.
+#
+# Build (on the GPU host, as the unprivileged user):
+#   podman build -t s3-llama-bench -f scripts/bench/llama.cpp/Containerfile .
+#
+# llama.cpp sources are NOT modified; if a patch ever seems necessary,
+# stop and ask (see the S3 task brief).
+FROM docker.io/rocm/dev-ubuntu-24.04:10.1.0-full
+
+# Pinned llama.cpp release tag; recorded in docs/gfx1151/baseline.md.
+ARG LLAMA_TAG=b13190
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates git cmake ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 --branch "${LLAMA_TAG}" \
+        https://github.com/ggml-org/llama.cpp /opt/llama.cpp
+
+WORKDIR /opt/llama.cpp
+RUN cmake -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DGGML_HIP=ON \
+        -DAMDGPU_TARGETS=gfx1151 \
+        -DLLAMA_CURL=OFF \
+    && cmake --build build -j "$(nproc)" --target llama-bench llama-cli
+
+ENTRYPOINT ["/opt/llama.cpp/build/bin/llama-bench"]
