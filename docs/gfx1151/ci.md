@@ -40,7 +40,7 @@ Triggers: `pull_request` and `push` on `gfx1151-integration`, plus manual
 
 | Job | Runner | What | When |
 |---|---|---|---|
-| `offline` | `ubuntu-24.04` (hosted) | apt nasm + LLVM 21 from apt.llvm.org (Ubuntu's own LLVM is too old for gfx1151), checks objdump knows gfx1201 **and** gfx1151, then `scripts/verify.sh` with `LLVM_OBJDUMP` set | always |
+| `offline` | `ubuntu-24.04` host, `ubuntu:26.04` container (same OS as the strix hosts) | apt nasm 3.01 + llvm-21 (knows gfx1201 **and** gfx1151; verified by assembling/disassembling `s_endpgm` per CPU), then `scripts/verify.sh` with `LLVM_OBJDUMP=/usr/bin/llvm-objdump` | always |
 | `gpu` | `[self-hosted, gfx1151]` | `rocminfo \| grep gfx1151` sanity, then `flock /srv/plasm/gpu.lock make -C kernels/gfx1201 verify` | only if repo variable `GPU_CI == 'true'` AND (push OR same-repo PR). Fork PRs never reach the LAN runner. |
 | `checkpoint` | `[self-hosted, gfx1151]` | writes `checkpoint.json` (sha, date, runner, results) and uploads artifact `checkpoint-<sha>`. Benchmarks plug in here later. | push events only, same `GPU_CI` gating, after `gpu` |
 | `ci-ok` | `ubuntu-24.04` | `if: always()`; fails if any needed job **failed or was cancelled** (skipped is fine). This is the single required status check on `gfx1151-integration`. | always |

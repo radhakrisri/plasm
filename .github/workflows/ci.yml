@@ -19,42 +19,37 @@ concurrency:
 jobs:
   offline:
     name: offline (hosted, no GPU)
+    # Same OS as the strix hosts: Ubuntu 26.04 ships nasm 3.01 (the Makefiles
+    # need its -w-reloc-rel/-w-reloc-abs flags) and llvm-21, which knows
+    # both gfx1201 and gfx1151. No apt.llvm.org needed.
     runs-on: ubuntu-24.04
+    container: ubuntu:26.04
     env:
-      # LLVM from apt.llvm.org knows gfx1201 and gfx1151; the hosted runner
-      # has no ROCm, so rdna.py and the Makefiles pick this up via
-      # LLVM_OBJDUMP. Scoped to this job: self-hosted runners use ROCm.
-      LLVM_OBJDUMP: /usr/lib/llvm-21/bin/llvm-objdump
+      LLVM_OBJDUMP: /usr/bin/llvm-objdump
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install toolchain (nasm, LLVM 21, python3-yaml)
+      - name: Install toolchain (nasm, llvm, python3-yaml)
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nasm python3-yaml wget lsb-release gpg
-          # llvm.org apt repo: Ubuntu's own LLVM is too old for gfx1151.
-          . /etc/os-release
-          wget -q -O - https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/llvm.gpg
-          echo "deb https://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-21 main" \
-            | sudo tee /etc/apt/sources.list.d/llvm21.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends llvm-21
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            nasm make gcc binutils python3 python3-yaml
+          nasm -v
           "$LLVM_OBJDUMP" --version
 
-      - name: llvm-objdump knows gfx1201 and gfx1151
+      - name: llvm knows gfx1201 and gfx1151
         run: |
           set -euo pipefail
-          BIN=/usr/lib/llvm-21/bin
           # Probe for real: assemble s_endpgm per target with llvm-mc,
           # then disassemble it back with llvm-objdump.
           for cpu in gfx1201 gfx1151; do
-            echo 's_endpgm' | "$BIN/llvm-mc" -triple=amdgcn-amd-amdhsa \
+            echo 's_endpgm' | llvm-mc -triple=amdgcn-amd-amdhsa \
               -mcpu="$cpu" -filetype=obj -o /tmp/probe-$cpu.o
-            "$BIN/llvm-objdump" -d --mcpu="$cpu" /tmp/probe-$cpu.o \
+            "$LLVM_OBJDUMP" -d --mcpu="$cpu" /tmp/probe-$cpu.o \
               | grep -q 's_endpgm'
-            echo "OK: LLVM 21 knows $cpu (assembled + disassembled s_endpgm)"
+            echo "OK: LLVM knows $cpu (assembled + disassembled s_endpgm)"
           done
 
       - name: Verify (unit tests + offline build/verify of all kernels)
