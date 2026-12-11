@@ -5,6 +5,7 @@ Backlog: https://github.com/radhakrisri/plasm/issues/21 (S5). Pure python,
 no GPU needed; consumed by docs/gfx1151/design.md and re-runnable:
 
     python3 scripts/gfx1151/roofline.py                 # default table
+    python3 scripts/gfx1151/roofline.py --moe --measured 224.29
     python3 scripts/gfx1151/roofline.py --measured 204.31
 
 Also parses the machine-readable output of scripts/gfx1151/bw_probe.hip
@@ -59,6 +60,11 @@ def _moe_params(c):
     return (c["n_expert_used"] + 1) * one * c["n_layer"]  # +1 = shared expert
 
 
+def _one_expert_params(c):
+    """Params of a single routed expert across all layers."""
+    return 3 * c["n_embd"] * c["ff_exp"] * c["n_layer"]
+
+
 def _gdn_layer_params(c):
     """Gated DeltaNet projection stack (Qwen3-Next style).
 
@@ -111,8 +117,57 @@ def ceiling_toks(bw_gbps, bytes_per_token, batch=1):
 
     `batch` = speculative verify width (DFlash2/MTP): one weight stream
     serves up to `batch` tokens per step, so the ceiling scales linearly.
+
+    WARNING: this is the FULL-OVERLAP bound only. It assumes every token in
+    the step reads the same routed-expert bytes. For MoE models use
+    `moe_ceiling_toks`, which interpolates between this bound and the
+    independent-routing union bound.
     """
     return bw_gbps * 1e9 / bytes_per_token * batch
+
+
+# --------------------------------------------------------------------------
+# MoE expert-union batch model
+# --------------------------------------------------------------------------
+def expected_distinct_experts(b, c=QWEN4_35B_A3B):
+    """Expected number of distinct experts touched by `b` tokens under
+    uniform independent routing: E = N * (1 - (1 - K/N)^B).
+
+    Qwen4-35B-A3B: N=256, K=8 -> E(8) ~= 57.4, i.e. 7.18x the routed
+    bytes of a single token's expert set.
+    """
+    if b < 1:
+        raise ValueError("batch must be >= 1")
+    n, k = c["n_expert"], c["n_expert_used"]
+    return n * (1.0 - (1.0 - k / n) ** b)
+
+
+def step_params(b, overlap=1.0, c=QWEN4_35B_A3B):
+    """Weight params read per verify step of `b` tokens.
+
+    `overlap` is the fraction of INDEPENDENT routing (review convention):
+      overlap=1.0 -> independent union bound (E(B) distinct experts);
+      overlap=0.0 -> full overlap (all tokens share one K-expert set,
+                      equals `active_params`);
+    in between interpolates the distinct-expert count.
+
+    The shared expert and all non-expert weights are read once per step
+    regardless of routing; only the routed-expert stream is scaled by the
+    effective distinct count (the naive variant that also scales the shared
+    expert over-counts by ~8%).
+    """
+    if b < 1:
+        raise ValueError("batch must be >= 1")
+    one = _one_expert_params(c)
+    e = expected_distinct_experts(b, c)
+    eff = c["n_expert_used"] * (1.0 - overlap) + e * overlap
+    shared = active_params(c) - _moe_params(c) + one  # non-expert + shared exp
+    return shared + eff * one
+
+
+def moe_ceiling_toks(bw_gbps, b, overlap=1.0, bpw=4.85, c=QWEN4_35B_A3B):
+    """MoE-aware bandwidth ceiling in tok/s for a `b`-wide verify step."""
+    return bw_gbps * 1e9 / (step_params(b, overlap, c) * bpw / 8.0) * b
 
 
 # --------------------------------------------------------------------------
@@ -168,6 +223,30 @@ def format_table(bw_points, c=QWEN4_35B_A3B, bpw=4.85):
     return "\n".join(lines)
 
 
+def format_moe_table(bw_points, bs=(1, 8), bpw=4.85, c=QWEN4_35B_A3B):
+    """Roofline table with MoE expert-union bounds: for each bandwidth,
+    the B=1 ceiling and, per batch width, the independent-routing and
+    full-overlap ceilings."""
+    lines = [
+        f"step params: B=1 {step_params(1, c=c) / 1e9:.3f} B | "
+        f"B=8 indep {step_params(8, overlap=1.0, c=c) / 1e9:.3f} B | "
+        f"B=8 overlap {step_params(8, overlap=0.0, c=c) / 1e9:.3f} B "
+        f"(E(8)={expected_distinct_experts(8, c):.1f} distinct experts)",
+        "",
+        f"{'bandwidth (GB/s)':>18}  {'source':<24}  {'B=1':>8}  "
+        + "  ".join(f"{'B=' + str(b) + ' indep':>11}"
+                    f"{'B=' + str(b) + ' overlap':>13}" for b in bs),
+    ]
+    for bw, label in bw_points:
+        row = (f"{bw:>18.2f}  {label:<24}  "
+               f"{moe_ceiling_toks(bw, 1, bpw=bpw, c=c):>8.1f}")
+        for b in bs:
+            row += (f"{moe_ceiling_toks(bw, b, overlap=1.0, bpw=bpw, c=c):>11.1f}"
+                    f"{moe_ceiling_toks(bw, b, overlap=0.0, bpw=bpw, c=c):>13.1f}")
+        lines.append(row)
+    return "\n".join(lines)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bpw", type=float, default=4.85,
@@ -176,6 +255,8 @@ def main(argv=None):
                     metavar="GBPS", help="measured read GB/s row(s)")
     ap.add_argument("--parse", metavar="FILE",
                     help="parse a bw_probe.hip output file and add its row")
+    ap.add_argument("--moe", action="store_true",
+                    help="print the MoE expert-union table instead")
     args = ap.parse_args(argv)
 
     points = [(256.0, "LPDDR5X-8000 theoretical"),
@@ -187,7 +268,10 @@ def main(argv=None):
         points.append((m["read_gbps_best"], "bw_probe strix (best)"))
     for bw in args.measured:
         points.append((bw, "manual"))
-    print(format_table(points, bpw=args.bpw))
+    if args.moe:
+        print(format_moe_table(points, bpw=args.bpw))
+    else:
+        print(format_table(points, bpw=args.bpw))
     return 0
 
 

@@ -123,3 +123,81 @@ class TestFormatTable(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+# ---------------------------------------------------------------------------
+# Expert-union (MoE) batch model — review feedback: B=8 ceiling must not
+# assume all verified tokens share one expert set. Independent routing over
+# Q4_N_EXPERT=256 experts with Q4_N_EXPERT_USED=8 gives expected distinct
+# experts E(B) = 256*(1-(1-8/256)^B) ~= 57.4 at B=8, i.e. ~7.2x the B=1
+# routed-expert bytes, between which and full overlap the truth lies.
+# ---------------------------------------------------------------------------
+class TestExpertUnion(unittest.TestCase):
+    def test_expected_distinct_b1_equals_topk(self):
+        self.assertAlmostEqual(roofline.expected_distinct_experts(1), 8.0)
+
+    def test_expected_distinct_b8_matches_binomial(self):
+        # 256*(1-(1-8/256)^8) = 57.4157...
+        self.assertAlmostEqual(roofline.expected_distinct_experts(8),
+                               57.4157, delta=0.01)
+
+    def test_distinct_monotonic_and_bounded(self):
+        prev = 0.0
+        for b in range(1, 33):
+            e = roofline.expected_distinct_experts(b)
+            self.assertGreaterEqual(e, prev)
+            self.assertLessEqual(e, 256.0)
+            prev = e
+
+    def test_b_below_one_raises(self):
+        with self.assertRaises(ValueError):
+            roofline.expected_distinct_experts(0)
+        with self.assertRaises(ValueError):
+            roofline.step_params(0)
+
+    def test_step_params_b1_equals_active_params(self):
+        self.assertAlmostEqual(
+            roofline.step_params(1), roofline.active_params(), delta=1.0)
+
+    def test_step_params_full_overlap_b8_equals_active(self):
+        # overlap=0.0 -> every token routes to the same 8 experts
+        self.assertAlmostEqual(
+            roofline.step_params(8, overlap=0.0),
+            roofline.active_params(), delta=1.0)
+
+    def test_step_params_independent_b8(self):
+        # shared (1.954 B incl. shared expert) + 57.42 distinct experts
+        # * 0.1258 B = ~9.18 B params per step
+        self.assertAlmostEqual(roofline.step_params(8, overlap=1.0),
+                               9.18e9, delta=0.05e9)
+
+    def test_overlap_interpolates_between_bounds(self):
+        full = roofline.step_params(8, overlap=0.0)   # same experts for all
+        indep = roofline.step_params(8, overlap=1.0)  # independent routing
+        mid = roofline.step_params(8, overlap=0.5)
+        self.assertGreater(indep, full)   # independent reads more
+        self.assertGreater(indep, mid)
+        self.assertGreater(mid, full)
+
+    def test_ceiling_independent_b8_strix_band(self):
+        # ~322 tok/s under independent routing (naive over-count bound:
+        # ~300; full overlap: ~1000).
+        c = roofline.moe_ceiling_toks(224.29, 8, overlap=1.0)
+        self.assertGreater(c, 300.0)
+        self.assertLess(c, 350.0)
+
+    def test_ceiling_independent_b8_r9700_band(self):
+        # ~920 tok/s under independent routing (naive: ~850; overlap: ~2845)
+        c = roofline.moe_ceiling_toks(640.0, 8, overlap=1.0)
+        self.assertGreater(c, 840.0)
+        self.assertLess(c, 1000.0)
+
+    def test_ceiling_b1_matches_legacy(self):
+        legacy = roofline.ceiling_toks(
+            224.29, roofline.active_bytes_per_token(), batch=1)
+        self.assertAlmostEqual(
+            roofline.moe_ceiling_toks(224.29, 1, overlap=1.0), legacy)
+
+    def test_format_moe_table_contains_bounds(self):
+        t = roofline.format_moe_table([(224.29, "strixfx")])
+        self.assertIn("indep", t)
+        self.assertIn("overlap", t)

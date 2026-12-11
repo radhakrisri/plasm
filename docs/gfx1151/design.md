@@ -19,6 +19,14 @@ replacing the mechanisms where the hardware differs. S1's
    The B=1 roofline ceiling drops to **~125 tok/s**. Everything downstream follows
    from amortising that one weight stream (speculative B=8 verify) and never
    re-reading weights.
+1b. **Speculation is not free on an MoE model.** The B=8 ceiling is *not* 8×B=1:
+   with independent routing, 8 verified tokens touch an expected 57.4 distinct
+   experts (64 draws from 256), so a B=8 step reads ~9.18 B params instead of
+   2.96 B — the ceiling is **~320 tok/s under independent routing, ~1000 tok/s
+   under full expert overlap** (§4). Real draft tokens are correlated, so the
+   truth is in that band; **MoE expert-union/dedup efficiency is therefore a
+   first-class design topic** (§5, §7-F5), and S3 must measure the real overlap
+   across consecutive tokens (§8).
 2. **Keep the entire DP4A/GEMV + fused-epilogue + barrier-elimination philosophy.**
    It is bandwidth/latency engineering, not ISA engineering: DP4A (`v_dot4_i32_i8`),
    DPP reductions, VOPD, VGPR-resident attention all exist on gfx1151 (S1 §4).
@@ -37,7 +45,9 @@ replacing the mechanisms where the hardware differs. S1's
 6. **Implementation order** (§7): toolchain → smoke → GEMV/MoE core (the bandwidth-
    bound 80%) → fused attention/GDN → head screen → DFlash2 (CPU drafter) → EXL3.
    Highest value-per-effort first; each step gated by a CPU-reference parity test
-   or a bench against the §4 roofline targets.
+   or a bench against the §4 roofline targets. F5 carries the expert-union work
+   (dedup tuning + overlap calibration); F6's DFlash2 target is derived from the
+   corrected MoE-aware ceilings.
 
 ---
 
@@ -273,43 +283,68 @@ Model: `scripts/gfx1151/roofline.py` (unit-tested; dims mirrored from
 At UD-Q4_K_M ≈ 4.85 bpw that is **1.795 GB of weights per token** (KV/SSM-state
 traffic <1 % at seq ≤ 2048, excluded).
 
+**The MoE batch model.** A B-token verify step reads every weight once — *except*
+the routed experts, which differ per token. With independent routing over
+`Q4_N_EXPERT=256` experts and `Q4_N_EXPERT_USED=8`, the expected distinct expert
+count is `E(B) = 256·(1 − (1 − 8/256)^B)`: **E(8) ≈ 57.4** — 7.18× the routed
+bytes of a single token's expert set. Splitting the 2.961 B into non-expert +
+shared expert (1.954 B, read once per step regardless of routing) and routed
+experts (0.126 B each):
+
+- **Full-overlap bound** (every verified token routes identically — what the flat
+  "8×B=1" model implicitly assumes): 2.961 B params/step.
+- **Independent-routing bound** (`roofline.py: step_params(8, overlap=1.0)`):
+  1.954 + 57.4×0.126 = **9.18 B params/step** (~5.57 GB @ 4.85 bpw).
+- Real draft tokens come from one draft model continuing one prompt, so their
+  routing is correlated: the truth lies between the two bounds. The upstream
+  `k_moe_dedup_b4` / `k_router_dedup_b16` kernels exist precisely to harvest that
+  overlap, so **expert-union efficiency is a first-class design topic** (§5,
+  §7-F5), and S3 must measure the real overlap (§8).
+
 ```
-$ python3 scripts/gfx1151/roofline.py --measured 224.29 --measured 224.89
-active params/token: 2.961 B, weight bytes/token @ 4.85 bpw: 1.795 GB
+$ python3 scripts/gfx1151/roofline.py --moe --measured 224.29 --measured 640
+step params: B=1 2.961 B | B=8 indep 9.179 B | B=8 overlap 2.961 B (E(8)=57.4 distinct experts)
 
-  bandwidth (GB/s)  source                         B=1 tok/s   B=8 tok/s
-            256.00  LPDDR5X-8000 theoretical           142.6      1141.0
-            180.00  LPDDR5X pessimistic                100.3       802.2
-            224.29  manual                             125.0       999.6
-            224.89  manual                             125.3      1002.3
+  bandwidth (GB/s)  source                     B=1   B=8 indep  B=8 overlap
+            256.00  LPDDR5X-8000 theoretical   142.6      368.0       1141.0
+            224.29  bw_probe strix-1 measured  125.0      322.4        999.6
+            640.00  R9700 GDDR6                356.6      920.0       2852.4
 ```
 
-Reading of the table vs upstream (README, R9700 @ 640 GB/s GDDR6):
+Reading of the table vs upstream (README, R9700 @ 640 GB/s):
 
-| engine | R9700 measured | R9700 B-matched ceiling* | efficiency | Strix Halo ceiling (224.29 GB/s) |
-|---|---:|---:|---:|---:|
-| `qwen4_kfd` MTP=3 (B=4) | 213.33 tok/s | 1 428 | 15 % | 500 |
-| `qwen4_dflash2_kfd` B=8 | 418.84 tok/s | 2 856 | 15 % | 999 |
-| `qwen4_dflash2_kfd_cpu` B=8 | 441.98 tok/s | 2 856 | 15 % | 999 |
-| exl3-INT8 B=8 (535.54 bare-metal) | 535.54 tok/s | 2 856† | 19 % | ~900† |
+| engine | R9700 measured | vs indep bound (920) | vs overlap bound (2852) |
+|---|---:|---:|---:|
+| `qwen4_kfd` MTP=3 (B=4) | 213.33 tok/s | — (B=4 bounds: 574 / 1594) | — |
+| `qwen4_dflash2_kfd` B=8 | 418.84 tok/s | 45.5 % | 14.7 % |
+| `qwen4_dflash2_kfd_cpu` B=8 | 441.98 tok/s | 48.0 % | 15.5 % |
 
-\* ceiling = 640 GB/s ÷ 1.795 GB × B. † at 4.01 bpw the per-token stream is
-1.50 GB, so ceilings are ×1.2 higher.
+**Corrected efficiency conclusion.** An earlier draft of this doc quoted "~15 %
+of the bandwidth ceiling" for upstream's speculative paths; that was computed
+against the *full-overlap* bound, the optimistic end of the band. Against the
+independent-routing bound — the pessimistic end, and the right planning number
+while overlap is unmeasured — upstream's B=8 engines run at **~46–48 %**. The
+truth is between: **15–48 %**, set by the expert overlap across consecutive
+verified tokens, which nobody has measured yet (§8). Two things survive the
+correction:
 
-Two conclusions:
+1. Upstream's speculative paths are **not** bandwidth-saturated under either
+   bound, so on Strix Halo the same kernels would be slowed mainly by the
+   CU/VALU ratio (40 CU × 2.9 GHz RDNA3.5 vs 64 CU × ~2.6 GHz RDNA4 with 2×
+   DP4A/WMMA rates — roughly 2–2.5× compute deficit), not by 2.85×.
+2. But the Strix Halo B=8 planning band is **~300–1000 tok/s** (296 tok/s even
+   at zero expert reuse — 64 distinct experts is the hard maximum of 64 draws),
+   not the flat ~1000 the old model implied. Every redundant expert read and
+   every ms of non-bandwidth-bound step time costs 2.85× more here.
 
-1. **Upstream's speculative paths run at ~15 % of the bandwidth ceiling** — they
-   are compute/dispatch/latency bound at B=8 (14.6–15.8 ms/step vs a 2.8 ms
-   bandwidth-bound step). So on Strix Halo the *same kernels* would not be 2.85×
-   slower; they'd be slower by whatever the CU/VALU ratio says (40 CU × 2.9 GHz
-   RDNA3.5 vs 64 CU × ~2.6 GHz RDNA4 with 2× DP4A/WMMA rates on RDNA4 — roughly
-   2–2.5× compute deficit).
-2. **The headroom on Strix Halo is in closing that 15 % gap, and it is worth
-   more here** because every ms of non-bandwidth-bound step time costs 2.85× more
-   in opportunity terms. Targets (§5): B=1 non-spec **≥ 100 tok/s** (80 % of
-   ceiling), DFlash2 B=8 **≥ 250 tok/s** (25 % of ceiling — better relative
-   efficiency than upstream, because the CPU drafter removes draft latency and
-   the 128 GB unified memory removes all offload copies), stretch **350 tok/s**.
+**Targets.** B=1 non-spec **≥ 100 tok/s** (80 % of the 125 ceiling). DFlash2
+B=8 **≥ 180 tok/s** target, stretch **≥ 250 tok/s**: 180 is upstream's
+*relative* efficiency (~56 % of the independent bound) plus the Strix-specific
+zero-copy drafter advantage; 250 (~78 % of the independent bound) additionally
+requires the dedup path to harvest real overlap. If S3 measures high
+consecutive-token expert overlap, the ceiling rises toward 1000 and these
+targets are revisited upward. The old stretch of 350 sat above the independent
+bound and is withdrawn.
 
 ---
 
@@ -321,9 +356,9 @@ Two conclusions:
 | attention/GQA | **keep** | VGPR-resident design ports whole (b128 loads exist); V-prefetch-before-softmax unchanged | latency | parity with gfx12 per-step |
 | GDN recurrence | **keep** | VOPD + DPP + `ds_bpermute` all unchanged; single `s_barrier` only where the epilogue already barriers; 256→160 WG retune (4/CU × 40) | VALU + S-state BW | parity per-step |
 | norms/RoPE/HC fusion | **keep** | fusion is ISA-independent; barrier *count* target unchanged (0 inside fused kernels) | launch overhead | parity |
-| router/top-k/dedup | **keep** | unchanged (1 WG, 3 KiB LDS) | latency | parity |
+| router/top-k/dedup | **keep + promote** | unchanged mechanism (1 WG, 3 KiB LDS), but under independent routing this family *is* the expert-union lever: `k_moe_dedup_*` harvests the overlap that pulls a B=8 step from the 9.18 B-param independent bound toward 2.96 B (§4). Retune dedup width for B=8 and calibrate against S3's measured overlap | latency | union amortisation: ≤ 48 effective distinct experts/step at B=8 (§4 target) |
 | LM-head 2-bit screen | **redesign** | B=1: keep DP4A screen. B≥8: **prefer gfx1151-only `v_wmma_i32_16x16x16_iu4`** (2-VGPR fragments, native 4-bit) over relaid-out iu8; packer emits iu4-mapped Lloyd-Max codes; fall back to iu8-with-new-layout if iu4 numerics force a residual correction | BW (2-bit stream) / VALU at B=8 | 0.47 ms-equivalent screen at B=8 |
-| DFlash2 draft (GPU FP8) | **drop (FP8), replace** | no FP8 WMMA/converts on gfx1151. Phase 1: **CPU drafter** (`df_cpu_draft_b8` ABI ports unchanged; Zen 5 + 128 GB unified memory makes taps zero-copy). Phase 2 (optional, F5): iu8/iu4-WMMA GPU draft with software quantisation | dispatch latency | ≥ 441.98 tok/s e2e (CPU-draft parity) |
+| DFlash2 draft (GPU FP8) | **drop (FP8), replace** | no FP8 WMMA/converts on gfx1151. Phase 1: **CPU drafter** (`df_cpu_draft_b8` ABI ports unchanged; Zen 5 + 128 GB unified memory makes taps zero-copy). Phase 2 (optional, F5): iu8/iu4-WMMA GPU draft with software quantisation. Draft quality matters doubly here: correlated draft tokens raise expert overlap and shrink the 9.18 B-param step (§4) | dispatch latency + expert overlap | **≥ 180 tok/s** e2e (stretch 250; 441.98 R9700 parity is unreachable — above the Strix independent bound) |
 | dflash-fp4 (OpenCL) | **drop** | FP8-dependent end to end; the Q8_0 CPU drafter already beat it upstream | — | — |
 | EXL3 INT8 + 2-bit head | **redesign (deferred, F7)** | iu8 WMMA with gfx11 4-VGPR fragments: **packer-side relayout** (fragment order is a packer contract, §2.8) + LDS staging rewrite under the combined `lgkmcnt`; FWHT pre-pass ports as-is (scalar DP4A-era ops all identical) | BW (4.01 bpw stream) | ~1.2× §4 B=1 ceiling at 4.01 bpw |
 | dense (reference) | **keep** | mechanical port; serves as the F2 smoke | — | verify parity |
@@ -387,12 +422,16 @@ Dependencies: F2 needs S2's PM4 path green; F3–F7 need F1.
 | 2 | **F2** #8 | `kernels/gfx1151/` kfd_smoke: soc15 PM4 + gfx11 descriptor (S1 §5.1 fields, S2 findings) | `tests/kfd/run_smoke.sh` on strix-1 under `flock`: kernel writes a known pattern, host verifies; wave32 lane-count assertion closes S1 open Q1 | smoke green, wave32 confirmed end-to-end |
 | 3 | **F3** #9 | Port the GEMV/MoE core (qwen4 `k_gemv_*`, `k_moe_*`, router, dedup — §2.1/2.5) with waitcnt/MUBUF/neg-bit rework; retune grids to 40 CU | `qwen4/verify_unit.py` CPU-reference parity on every ported kernel (existing harness); then a GEMV-only DRAM bandwidth bench vs §4 | GEMV family ≥ 80 % of 224 GB/s on a K=2048 sweep |
 | 4 | **F4** #10 | Port fused attention/GDN/norms/RoPE/HC kernels (§2.2–2.4) + qwen4 baseline e2e (GGUF UD-Q4_K_M, MTP=3) | e2e greedy-parity vs gfx12 golden logits (existing verify flow); tok/s bench | **≥ 100 tok/s** B=1-equivalent decode (§4) |
-| 5 | **F5** #11 | Strix Halo optimisation: 2-bit head screen on **iu4 WMMA** (§5); MoE dedup/scheduling under unified memory; optional iu8-WMMA GPU draft | packer round-trip unit test (Lloyd-Max → iu4 → dequant exact); screen parity test: 100 % top-256 recall vs exact-Q4_0 on golden prompts (mirrors README's screen metric); bench | screen ≤ 0.6 ms B=8; recall 100 % |
-| 6 | **F6** #12 | DFlash2 path: CPU drafter first (`df_cpu_draft_b8` ABI unchanged), then optional GPU i8 draft | `verify_dflash2_ref.py` acceptance-parity vs CPU reference; e2e tok/s bench | **≥ 250 tok/s** (stretch 350) |
+| 5 | **F5** #11 | Strix Halo optimisation: **expert-union efficiency** — measure real consecutive-token expert overlap, tune `k_moe_dedup_*` width and dedup placement for B=8 (§4/§5); 2-bit head screen on **iu4 WMMA** (§5); MoE scheduling under unified memory | overlap-measurement harness output feeding `roofline.py --moe` as the calibrated `overlap` factor; dedup unit test (identical expert sets → 1× reads); packer round-trip unit test (Lloyd-Max → iu4 → dequant exact); screen parity: 100 % top-256 recall vs exact-Q4_0 | ≤ 48 effective distinct experts/step at B=8; screen ≤ 0.6 ms B=8 |
+| 6 | **F6** #12 | DFlash2 path: CPU drafter first (`df_cpu_draft_b8` ABI unchanged), then optional GPU i8 draft | `verify_dflash2_ref.py` acceptance-parity vs CPU reference; e2e tok/s bench against the §4 MoE-aware band | **≥ 180 tok/s** (stretch 250; independent bound 322, overlap bound 1000) |
 | 7 | **F7** #13 | EXL3 INT8: FWHT pre-pass + split-K/U port (mechanical), then iu8-WMMA relayout (packer + LDS staging, §5) | `pack_exl3_int8.py` golden-vector fragment test per layout; `verify` parity vs CPU EXL3 decoder; bench | ≥ 1.2× §4 B=1 ceiling at 4.01 bpw |
 
-Steps 3→4 are the critical path to a usable engine; 5/6 are the speed story; 7 is
-the density story. F2 is hard-gated on S2 merging its PM4 conversion.
+Steps 3→4 are the critical path to a usable engine; 5/6 are the speed story;
+7 is the density story. F2 is hard-gated on S2 merging its PM4 conversion.
+Given §4's corrected band, **F5's expert-union measurement is a dependency of
+F6's target**: F6's ≥180 tok/s assumes the dedup path harvests whatever overlap
+S3 measures, so the overlap harness should land at the start of F5 (or fold into
+S3, §8 item 0).
 
 ---
 
@@ -401,6 +440,13 @@ the density story. F2 is hard-gated on S2 merging its PM4 conversion.
 S3 has no data yet; this spike already produced its headline number (§3.2).
 Proposed S3 scope, in order:
 
+0. **Real expert overlap across consecutive tokens** — the input the §4 band and
+   every F5/F6 target depend on. Log the router's top-8 expert ids per token
+   over real prompts (llama.cpp router logging, or a small instrumented run),
+   compute the distinct-expert count per consecutive-token window of size 1/4/8,
+   feed the amortisation factor into `roofline.py --moe`, and re-issue §4/§5
+   targets against the calibrated overlap. Also per-layer: overlap is expected
+   to differ between GDN and GQA layers.
 1. **Adopt §3.2** as the baseline read-BW row; re-run `bw_probe.hip` on strix-2
    and under load (CPU drafter active) to quantify CPU/GPU contention on the
    unified stream — the one Strix-Halo-specific risk with no gfx12 analogue.
@@ -428,6 +474,8 @@ Proposed S3 scope, in order:
   F5's packer test decides iu4 vs iu8-relayout.
 - **`v_min_f32`/`v_max_f32` NaN audit** (S1 open Q7): ~100 clamp sites; expected
   mechanical, but must be a checklist item in F3/F4 reviews.
+- **Expert overlap is unmeasured** — the §4 band (300–1000 tok/s at B=8) and the
+  F5/F6 targets are provisional until S3 item 0 calibrates the overlap factor.
 - **Roofline model granularity**: `roofline.py` counts weight-matrix params; HC
   combiners/norms approximated at 1 M/layer. ±5 % on the ceiling — enough for
   targets, not for claims.
