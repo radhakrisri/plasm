@@ -46,11 +46,15 @@ jobs:
       - name: llvm-objdump knows gfx1201 and gfx1151
         run: |
           set -euo pipefail
-          # --mcpu must be accepted for both targets.
+          BIN=/usr/lib/llvm-21/bin
+          # Probe for real: assemble s_endpgm per target with llvm-mc,
+          # then disassemble it back with llvm-objdump.
           for cpu in gfx1201 gfx1151; do
-            "$LLVM_OBJDUMP" -d --mcpu="$cpu" /dev/null >/dev/null \
-              || { echo "llvm-objdump does not know $cpu" >&2; exit 1; }
-            echo "OK: llvm-objdump knows $cpu"
+            echo 's_endpgm' | "$BIN/llvm-mc" -triple=amdgcn-amd-amdhsa \
+              -mcpu="$cpu" -filetype=obj -o /tmp/probe-$cpu.o
+            "$BIN/llvm-objdump" -d --mcpu="$cpu" /tmp/probe-$cpu.o \
+              | grep -q 's_endpgm'
+            echo "OK: LLVM 21 knows $cpu (assembled + disassembled s_endpgm)"
           done
 
       - name: Verify (unit tests + offline build/verify of all kernels)
