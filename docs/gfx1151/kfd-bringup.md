@@ -50,16 +50,63 @@ GPU work is submitted.
    exactly**. gfx1151 topology reports `ctl_stack_size 16384` (0x4000);
    `kfd.asm` hardcodes `KFD_CTL_STACK_SZ 0x7000` (gfx12 value) → `EINVAL`.
 2. `properties->ctx_save_restore_area_size >= node_props.cwsr_size`
-   (gfx1151: `19185664` = 0x12457C0 ≈ 18.3 MiB). The gfx12 value
-   `0x1d47000` (≈30 MiB) is larger, so this passes, but should be trimmed.
-3. `eop_ring_buffer_size >= node_props.eop_buffer_size` — 4 KiB is fine.
+   (gfx1151: `19185664` = 0x124C000 ≈ 18.3 MiB).
+3. **The CWSR BO mapping must be exactly**
+   `ALIGN((ctx_save_restore_area_size + node_props.debug_memory_size) *
+   num_xcc, PAGE_SIZE)` — `kfd_queue_buffer_get()` requires the VM mapping
+   to start at the requested address and end exactly `expected_size`.
+   `debug_memory_size` is computed in `kfd_queue_ctx_save_restore_size()`
+   and is **not** in sysfs:
+   `debug_memory_size = ALIGN(wave_num * 32, 64)`.
+   For gfx1151: `cu_num = simd_count/simd_per_cu = 80/2 = 40`,
+   `wave_num = 40 * 2 SIMD * 16 max_waves = 1280` (cross-checked:
+   `ctl_stack_size = ALIGN(40 + 1280*12 + 8, 4096) = 16384` ✓ matches the
+   topology value), so `debug_memory_size = 40960` (0xA000) and the CWSR
+   BO must be **exactly 19185664 + 40960 = 19226624 bytes (0x1250000)**.
+   Any slack (gfx12's 0x1d57000 alloc, or +0x10000) also fails.
+4. `eop_ring_buffer_size >= node_props.eop_buffer_size` — 4 KiB is fine
+   (`eop_buffer_size = 4096` for gfx ≥ 80000).
+
+### Probe evidence (`tests/kfd/probe_create_queue.py`, run on strix-1)
+
+A ctypes probe replicating the exact ioctl sequence bisected the failure:
+
+```
+variant=base          (CWSR BO = 19185664+40960, ctl 0x4000): CREATE_QUEUE OK queue_id=0
+variant=cwsr_nodeonly (CWSR BO = 19185664 only):               CREATE_QUEUE fail EINVAL
+variant=no_eop        (base minus EOP buffer):                  CREATE_QUEUE OK queue_id=0
+```
+
+Before the fix, every variant (gfx12 ctl 0x7000, CWSR slack, EOP in GTT,
+ring 0x200000, AQL format) failed with EINVAL — confirming checks 1–3.
+
+Note on the ioctl structs (kernel 7.0.0-48, `/usr/include/linux/kfd_ioctl.h`):
+`kfd_ioctl_alloc_memory_of_gpu_args` is
+`{va u64, size u64, handle u64 (out), mmap_offset u64, gpu_id u32, flags u32}`
+— handle @16, gpu_id @32, flags @36; `kfd_ioctl_acquire_vm_args` is
+`{drm_fd u32, gpu_id u32}`. `kfd.asm` already matches these.
 
 Everything else in `kfd_init` succeeds on the APU: topology fallback picks
 node 1 (`gfx_target_version 110501`, `drm_render_minor 128`), ACQUIRE_VM,
 GTT and the 512 MiB VRAM carve-out allocations, and the CWSR GTT allocation
 all succeed.
 
-## 2. Host facts (strix-1, KFD topology node 1)
+## 2. Queue creation: fixed (GREEN for CREATE_QUEUE)
+
+`kernels/gfx1151/proto/kfd.asm` now uses, for gfx1151:
+
+- topology filter `gfx_target_version == 110501`
+- `KFD_CTL_STACK_SZ = 0x4000` (exact topology match)
+- `KFD_CWSR_SIZE = 19185664`, `KFD_CWSR_ALLOC_SZ = 19226624`
+  (cwsr_size + debug_memory_size, exact)
+
+Result on strix-1: `AMDKFD_IOC_CREATE_QUEUE` succeeds; the smoke now reaches
+PM4 dispatch, which currently **times out** (15 s sync timeout, rptr stuck
+at 0, no kernel errors in `journalctl -k`). Next step: convert the PM4
+packet sequence (init SH regs, DISPATCH) from the gfx12 (RDNA4) format to
+the gfx9/10/11 (soc15) format.
+
+## 3. Host facts (strix-1, KFD topology node 1)
 
 ```
 gfx_target_version   110501        (gfx1151)
