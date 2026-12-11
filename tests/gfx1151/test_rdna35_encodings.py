@@ -203,6 +203,52 @@ class TestRdna35Gfx11Encodings(unittest.TestCase):
             with self.subTest(case=nasm_call):
                 self.check(nasm_call, llvm_src)
 
+    # --- global load/store "saddr" form (classic MUBUF) ----------------------
+    # address = s[saddr:saddr+1] + voffset + off; the saddr field holds the
+    # RAW SGPR pair register number (s[4:5] -> 4, s[104:105] -> 104).  This
+    # is the form the hardware-verified kernels/gfx1151/k_smoke.asm uses for
+    # its pointer-from-kernarg accesses; kernels whose pointers live in SGPR
+    # pairs use it to avoid S->V moves.  (design.md 6.5 excludes gfx12's
+    # OPTIONAL-saddr-operand globals, not this classic gfx11-native form.)
+    def test_global_saddr_form(self):
+        cases = (
+            ("R11_GLOBAL_LOAD_SADDR_U16 15, 12, 4",
+             "global_load_u16 v15, v12, s[4:5]"),
+            ("R11_GLOBAL_LOAD_SADDR_U16 100, 200, 104",
+             "global_load_u16 v100, v200, s[104:105]"),
+            ("R11_GLOBAL_LOAD_SADDR_B32 5, 6, 4",
+             "global_load_b32 v5, v6, s[4:5]"),
+            ("R11_GLOBAL_LOAD_SADDR_B32 5, 6, 104",
+             "global_load_b32 v5, v6, s[104:105]"),
+            ("R11_GLOBAL_LOAD_SADDR_B32 255, 254, 0",
+             "global_load_b32 v255, v254, s[0:1]"),
+            # pair widths: the macro takes the pair/group base register
+            ("R11_GLOBAL_LOAD_SADDR_B64 16, 11, 6",
+             "global_load_b64 v[16:17], v11, s[6:7]"),
+            ("R11_GLOBAL_LOAD_SADDR_B64 5, 7, 6",
+             "global_load_b64 v[5:6], v7, s[6:7]"),
+            ("R11_GLOBAL_LOAD_SADDR_B128 16, 11, 4",
+             "global_load_b128 v[16:19], v11, s[4:5]"),
+            ("R11_GLOBAL_STORE_SADDR_B32 0, 1, 0",
+             "global_store_b32 v0, v1, s[0:1]"),
+            ("R11_GLOBAL_STORE_SADDR_B32 6, 1, 2",
+             "global_store_b32 v6, v1, s[2:3]"),
+            ("R11_GLOBAL_STORE_SADDR_B32 255, 254, 104",
+             "global_store_b32 v255, v254, s[104:105]"),
+        )
+        for nasm_call, llvm_src in cases:
+            with self.subTest(case=nasm_call):
+                self.check(nasm_call, llvm_src)
+
+    def test_global_store_saddr_b32_matches_k_smoke_hardware_bytes(self):
+        # k_smoke.asm's store `global_store_b32 v0, v1, s[0:1]` is the
+        # hardware-verified ground truth on strix-1 (256/256 outputs, 20/20
+        # runs, zero kernel-log faults).  Pin the macro to those exact bytes.
+        self.assertEqual(
+            nasm_assemble("    R11_GLOBAL_STORE_SADDR_B32 0, 1, 0\n").hex().upper(),
+            "00006ADC00010000",
+        )
+
     # --- SMEM scalar loads (classic SMECMD, isa-delta 4.5) ------------------
     # gfx1151 SMEM: dw0 = 0xF4000000 | (sdst<<6) | (sbase>>1) | (width<<16),
     # width sel b32=0x00 b64=0x04 b128=0x08 b256=0x0C; dw1 = (S_NULL<<25) |
