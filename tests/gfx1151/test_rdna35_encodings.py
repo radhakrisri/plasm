@@ -59,7 +59,7 @@ def nasm_assemble(body: str) -> bytes:
         return out.read_bytes()
 
 
-_ENC_RE = re.compile(r";\s*encoding:\s*((?:0x[0-9a-fA-F]{2},?\s*)+)")
+_ENC_RE = re.compile(r";\s*encoding:\s*\[?((?:0x[0-9a-fA-F]{2},?\s*)+)\]?")
 
 
 def llvm_mc_bytes(asm_line: str) -> bytes:

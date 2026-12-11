@@ -142,7 +142,7 @@ gfx12 split-counter model lets kernels overlap VMEM and LDS waits differently.
 
 | gfx12 | gfx1151 |
 |---|---|
-| `R4_S_BARRIER` = `s_barrier_signal -1` (`0xBE804EC1`) + `s_barrier_wait -1` (`0xBF94FFFF`) | single `s_barrier` (`0xBDBD0000`) |
+| `R4_S_BARRIER` = `s_barrier_signal -1` (`0xBE804EC1`) + `s_barrier_wait -1` (`0xBF94FFFF`) | single `s_barrier` (`0xBFBD0000`) |
 
 `llvm-mc --mcpu=gfx1201` rejects `s_barrier`; `--mcpu=gfx1151` rejects
 `s_barrier_signal`/`s_barrier_wait`. gfx11 has the classic single-instruction
