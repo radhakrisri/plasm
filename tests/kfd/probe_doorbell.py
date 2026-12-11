@@ -27,6 +27,13 @@ WRITABLE, COHERENT, UNCACHED, NO_SUBSTITUTE = 0x80000000, 0x04000000, 0x02000000
 PUBLIC, EXECUTABLE = 0x20000000, 0x40000000
 GTT_EXEC = GTT | WRITABLE | PUBLIC | COHERENT | UNCACHED | EXECUTABLE
 
+# ROCr setup ioctls (owner hypothesis: upstream PR #2 issues these; do they matter?).
+# Numbers/structs verified against /tmp/kfdref/kfd_ioctl_upstream.h.
+KFD_IOC_GET_PROCESS_APERTURES_NEW = 0xC0104B14  # IOWR(0x14, {u64 ptr; u32 num; u32 pad})
+KFD_IOC_SET_MEMORY_POLICY         = 0x40204B04  # IOW(0x04, {u64 base; u64 size; u32 gpu_id; u32 def; u32 alt; u32 misc})
+KFD_IOC_RUNTIME_ENABLE            = 0xC0104B25  # IOWR(0x25, {u64 r_debug; u32 mode_mask; u32 caps_mask})
+ROCR = os.environ.get("PLASM_ROCR") == "1"
+
 GPU_ID = 32280
 CWSR_SIZE = 19185664
 CTL_STACK = 16384
@@ -44,6 +51,39 @@ def ioctl(fd, req, buf, mutate=True):
 # --- ACQUIRE_VM ---
 ioctl(kfd, KFD_IOC_ACQUIRE_VM, struct.pack("<II", drm, GPU_ID))
 print("ACQUIRE_VM ok")
+
+if ROCR:
+    # ROCr setup sequence, same order as upstream PR #2 (johnlockejrr) / ROCr.
+    # ACQUIRE_VM must precede these (it binds the process device they operate on).
+    class Aper(ctypes.Structure):
+        _fields_ = [("lds_base", ctypes.c_uint64), ("lds_limit", ctypes.c_uint64),
+                    ("scratch_base", ctypes.c_uint64), ("scratch_limit", ctypes.c_uint64),
+                    ("gpuvm_base", ctypes.c_uint64), ("gpuvm_limit", ctypes.c_uint64),
+                    ("gpu_id", ctypes.c_uint32), ("pad", ctypes.c_uint32)]
+    class AperArgs(ctypes.Structure):
+        _fields_ = [("ptr", ctypes.c_void_p), ("num_of_nodes", ctypes.c_uint32),
+                    ("pad", ctypes.c_uint32)]
+    aper = Aper()
+    try:
+        ioctl(kfd, KFD_IOC_GET_PROCESS_APERTURES_NEW,
+              AperArgs(ctypes.addressof(aper), 1, 0))
+        print(f"  GET_PROCESS_APERTURES_NEW ok: gpuvm=0x{aper.gpuvm_base:x}..0x{aper.gpuvm_limit:x}")
+    except OSError as e:
+        print(f"  GET_PROCESS_APERTURES_NEW failed: {e}")
+    try:
+        pol = bytearray(32)                      # alternate base/size=0, gpu_id@16, policies=0(cached), misc=0
+        struct.pack_into("<I", pol, 16, GPU_ID)
+        ioctl(kfd, KFD_IOC_SET_MEMORY_POLICY, pol)
+        print("  SET_MEMORY_POLICY ok (gpu_id set, default/alternate policy=cached)")
+    except OSError as e:
+        print(f"  SET_MEMORY_POLICY failed: {e}")
+    try:
+        rt = bytearray(16)                       # r_debug=0, mode_mask=KFD_RUNTIME_ENABLE_MODE_ENABLE_MASK
+        struct.pack_into("<I", rt, 8, 1)
+        ioctl(kfd, KFD_IOC_RUNTIME_ENABLE, rt)
+        print("  RUNTIME_ENABLE ok")
+    except OSError as e:
+        print(f"  RUNTIME_ENABLE failed (result ignored upstream): {e}")
 
 class MapBuf(ctypes.Structure):
     _fields_ = [("handle", ctypes.c_uint64), ("device_ids", ctypes.c_void_p),
@@ -147,6 +187,34 @@ if target.startswith("init"):
     wptr = len(stream) // 4
     print(f"target={target} init_pkts={n_init} init_dwords={init_dwords} "
           f"total_dwords={wptr} dst_va=0x{dst_va:x}")
+    print(f"ring[0:32] = {ring_mm[0:32].hex()}")
+elif target == "full":
+    # Replay kfd.asm's FULL 70-dword stream: 32-dword init + 28-dword dispatch
+    # register writes + 10-dword flush/RELEASE_MEM.  The DISPATCH_DIRECT slot is
+    # replaced by a safe 5-dword SET_SH_REG filler (RESTART_X/Y/Z=0, already proven
+    # safe by init) so the CP consumes the layout without executing a kernel.
+    parts = []
+    for p in INIT_PKTS:
+        parts.extend(p)                                                          # 0-31  init (32 dw)
+    parts += [0xC0065800, 0, 0xFFFFFFFF, 0x00FFFFFF, 0, 0, 10, 0x0001C1C1]       # 32-39 ACQUIRE_MEM SYS (8)
+    dummy_code = BASE + 0x2400000
+    parts += [0xC0027602, 0x020C, dummy_code & 0xFFFFFFFF, dummy_code >> 32]      # 40-43 PGM_LO (4)
+    parts += [0xC0027602, 0x0212, 0x000E000E, 0x00000000]                         # 44-47 RSRC1/2 (4)
+    dummy_kernarg = BASE + 0x241000
+    parts += [0xC0027602, 0x0240, dummy_kernarg & 0xFFFFFFFF, dummy_kernarg >> 32]# 48-51 USER_DATA_0/1 (4)
+    parts += [0xC0017602, 0x0207, 256]                                            # 52-54 NUM_THREAD_X (3)
+    parts += [0xC0037602, 0x021B, 0, 0, 0]                                        # 55-59 filler (5)
+    parts += [0xC0004600, 0x80000407]                                             # 60-61 CS_PARTIAL_FLUSH (2)
+    dst_va = BASE + 0x300000
+    parts += [0xC0064902, 0x00028514, 0x43000000,                                 # 62-69 RELEASE_MEM (8)
+              dst_va & 0xFFFFFFFF, dst_va >> 32,
+              MAGIC & 0xFFFFFFFF, MAGIC >> 32, 0]
+    stream = struct.pack("<%dI" % len(parts), *parts)
+    ring_mm[0:len(stream)] = stream
+    wptr = len(parts)
+    dst_mm = sig_mm
+    dst_off = 0
+    print(f"target=full total_dwords={wptr} (init32+dispatch28+flushrel10)")
     print(f"ring[0:32] = {ring_mm[0:32].hex()}")
 else:
     # target=ring: write into the ring BO itself (GPUVA proven mapped: CP fetched
