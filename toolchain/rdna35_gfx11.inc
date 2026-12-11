@@ -227,3 +227,412 @@
     dd (0xF40C0000 | (((%1) & 0x7F) << 6) | (((%2) >> 1) & 0x3F))
     dd ((S_NULL << 25) | ((%3) & 0x001FFFFF))
 %endmacro
+; ===========================================================================
+; COPY-PROMOTED FROM toolchain/rdna4_gfx12.inc  (design.md S6.1)
+;
+; These 75 macros have byte-identical encodings on gfx1151 (verified by
+; scripts/isa/encdiff.py: class 'same', and isa-delta.md S4).  Copied verbatim
+; so a ported kernel keeps a single include.  Names stay R4_* so encdiff keeps
+; validating them against the golden llvm-mc/objdump decode.
+;
+; Operand-encoder helpers below are arch-independent VOP3 selectors.
+; ===========================================================================
+
+%define R_IMM(n)        (128 + (n))     ; inline int constant 0..64
+%define R_NEG(n)        (192 + (n))     ; inline neg int constant -1..-16
+%define R_VSRC(v)       (256 + (v))     ; VGPR as 9-bit VOP src operand
+
+%macro R4_DS_BPERMUTE_B32 3         ; vdst, vaddr (lane*4), vdata
+    dd 0xDACC0000
+    dd ((((%1) & 0xFF) << 24) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_DS_LOAD_B32 3             ; vdst, vaddr, offset16
+    dd (0xD8D80000 | ((%3) & 0xFFFF))
+    dd ((((%1) & 0xFF) << 24) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_DS_STORE_B32 3            ; vaddr, vdata, offset16
+    dd (0xD8340000 | ((%3) & 0xFFFF))
+    dd ((((%2) & 0xFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+
+%macro R4_S_ADD_CO_CI_U32 3         ; sdst, ssrc0, ssrc1 (op=0x04)
+    dd (0x82000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_ADD_CO_U32 3            ; sdst, ssrc0, ssrc1 (op=0x00)
+    dd (0x80000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_AND_B32 3               ; sdst, ssrc0, ssrc1 (op=0x16)
+    dd (0x8B000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_AND_NOT1_B32 3          ; sdst, ssrc0, ssrc1 (op=0x22)
+    dd (0x91000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_AND_SAVEEXEC_B32 2      ; sdst, ssrc0
+    dd (0xBE802000 | (((%1) & 0x7F) << 16) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_BRANCH 1
+    dd (0xBFA00000 | ((((%1) - ($ + 4)) >> 2) & 0xFFFF))
+%endmacro
+
+
+%macro R4_S_CBRANCH_EXECNZ 1
+    dd (0xBFA60000 | ((((%1) - ($ + 4)) >> 2) & 0xFFFF))
+%endmacro
+
+
+%macro R4_S_CBRANCH_EXECZ 1
+    dd (0xBFA50000 | ((((%1) - ($ + 4)) >> 2) & 0xFFFF))
+%endmacro
+
+
+%macro R4_S_CBRANCH_SCC0 1
+    dd (0xBFA10000 | ((((%1) - ($ + 4)) >> 2) & 0xFFFF))
+%endmacro
+
+
+%macro R4_S_CBRANCH_SCC1 1
+    dd (0xBFA20000 | ((((%1) - ($ + 4)) >> 2) & 0xFFFF))
+%endmacro
+
+
+%macro R4_S_CBRANCH_VCCNZ 1
+    dd (0xBFA40000 | ((((%1) - ($ + 4)) >> 2) & 0xFFFF))
+%endmacro
+
+
+%macro R4_S_CBRANCH_VCCZ 1
+    dd (0xBFA30000 | ((((%1) - ($ + 4)) >> 2) & 0xFFFF))
+%endmacro
+
+
+%macro R4_S_CMP_EQ_U32 2            ; ssrc0, ssrc1 (op=0x06)
+    dd (0xBF060000 | (((%2) & 0xFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+
+%macro R4_S_CMP_GE_U32 2            ; ssrc0, ssrc1 (op=0x09)
+    dd (0xBF090000 | (((%2) & 0xFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+
+%macro R4_S_CMP_LT_U32 2            ; ssrc0, ssrc1 (op=0x0A)
+    dd (0xBF0A0000 | (((%2) & 0xFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+
+%macro R4_S_LSHL_B32 3              ; sdst, ssrc0, ssrc1 (op=0x08)
+    dd (0x84000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_LSHR_B32 3              ; sdst, ssrc0, ssrc1 (op=0x0A)
+    dd (0x85000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_MOV_B32 2               ; sdst, ssrc0
+    dd (0xBE800000 | (((%1) & 0x7F) << 16) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_MOV_B32_LIT 2           ; sdst, imm32
+    dd (0xBE8000FF | (((%1) & 0x7F) << 16))
+    dd (%2)
+%endmacro
+
+
+%macro R4_S_MUL_I32 3               ; sdst, ssrc0, ssrc1 (op=0x2C)
+    dd (0x96000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_NOP 1
+    dd (0xBF800000 | ((%1) & 0xFFFF))
+%endmacro
+
+
+%macro R4_S_OR_B32 3                ; sdst, ssrc0, ssrc1 (op=0x18)
+    dd (0x8C000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_SUB_CO_U32 3            ; sdst, ssrc0, ssrc1 (op=0x01)
+    dd (0x80800000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_XOR_B32 3               ; sdst, ssrc0, ssrc1 (op=0x1A)
+    dd (0x8D000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_V_ADD_F32_DPP 4           ; vdst, vsrc0, vsrc1, dpp_ctrl16
+    dd (0x060000FA | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9))
+    dd (0xFF000000 | (((%4) & 0xFFFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_V_ADD_F32_E32 3           ; vdst, src0, vsrc1 (op=0x03)
+    dd ((0x03 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_ADD_F32_LIT 3           ; vdst, imm32, vsrc1
+    dd ((0x03 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | 0xFF)
+    dd (%2)
+%endmacro
+
+
+%macro R4_V_ADD_NC_U32_E32 3        ; vdst, src0, vsrc1 (op=0x25)
+    dd ((0x25 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_AND_B32_E32 3           ; vdst, src0, vsrc1 (op=0x1B)
+    dd ((0x1B << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_ASHRREV_I32_E32 3       ; vdst, src0 (shift), vsrc1 (op=0x1A)
+    dd ((0x1A << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_BFE_I32 4               ; vdst, src0, offset, width (op=0x211)
+    dd (0xD6110000 | ((%1) & 0xFF))
+    dd ((((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_BFE_U32 4               ; vdst, src0, offset, width (op=0x210)
+    dd (0xD6100000 | ((%1) & 0xFF))
+    dd ((((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CMP_EQ_U32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 == vsrc1)
+    dd (0x7C940000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CMP_GE_U32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 >= vsrc1)
+    dd (0x7C9C0000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CMP_GT_F32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 > vsrc1)
+    dd (0x7C280000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CMP_GT_U32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 > vsrc1)
+    dd (0x7C980000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CMP_LE_U32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 <= vsrc1)
+    dd (0x7C960000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CMP_LT_F32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 < vsrc1)
+    dd (0x7C220000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CMP_LT_U32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 < vsrc1)
+    dd (0x7C920000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CMP_NE_U32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 != vsrc1)
+    dd (0x7C9A0000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CNDMASK_B32_E32 3       ; vdst, src0 (false), vsrc1 (true), implicit vcc_lo (op=0x01)
+    dd ((0x01 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_COS_F32_E32 2           ; vdst, src0 in TURNS = rad/(2*pi) (op=0x36)
+    dd (0x7E006C00 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CVT_F32_F16_E32 2       ; vdst, src0 (op=0x0B)
+    dd (0x7E001600 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CVT_F32_I32_E32 2       ; vdst, src0 (op=0x05)
+    dd (0x7E000A00 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CVT_F32_U32_E32 2       ; vdst, src0 (op=0x06)
+    dd (0x7E000C00 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CVT_I32_F32_E32 2       ; vdst, src0
+    dd (0x7E001100 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_DOT4_I32_IU8 4          ; vdst, src0(i8x4), src1(u8x4), src2(i32)
+    dd (0xCC164000 | ((%1) & 0xFF))
+    dd (0x18000000 | (((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_EXP_F32_E32 2           ; vdst, src0 (op=0x25, computes 2^x)
+    dd (0x7E004A00 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_FMAC_F32_E32 3          ; vdst += src0 * vsrc1 (op=0x2B)
+    dd ((0x2B << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_FMA_F32 4               ; vdst, src0, src1, src2 (op=0x213)
+    dd (0xD6130000 | ((%1) & 0xFF))
+    dd ((((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_LOG_F32_E32 2           ; vdst, src0 (op=0x27, computes log2(x))
+    dd (0x7E004E00 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_LSHLREV_B32_E32 3       ; vdst, src0 (shift), vsrc1 (op=0x18)
+    dd ((0x18 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_LSHRREV_B32_E32 3       ; vdst, src0 (shift), vsrc1 (op=0x19)
+    dd ((0x19 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_MAD_U32_U24 4           ; vdst, src0, src1, src2 (op=0x20B)
+    dd (0xD60B0000 | ((%1) & 0xFF))
+    dd ((((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_MOV_B32_E32 2           ; vdst, src0 (9-bit)
+    dd (0x7E000200 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_MOV_B32_LIT 2           ; vdst, imm32
+    dd (0x7E0002FF | (((%1) & 0xFF) << 17))
+    dd (%2)
+%endmacro
+
+
+%macro R4_V_MUL_F32_E32 3           ; vdst, src0, vsrc1 (op=0x08)
+    dd ((0x08 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_MUL_F32_LIT 3           ; vdst, imm32, vsrc1
+    dd ((0x08 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | 0xFF)
+    dd (%2)
+%endmacro
+
+
+%macro R4_V_MUL_LO_U32 3            ; vdst, src0, src1 (op=0x32C)
+    dd (0xD72C0000 | ((%1) & 0xFF))
+    dd ((((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_OR_B32_E32 3            ; vdst, src0, vsrc1 (op=0x1C)
+    dd ((0x1C << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_PERM_B32 4              ; vdst, src0, src1, src2
+    dd (0xD6440000 | ((%1) & 0xFF))
+    dd ((((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_RCP_F32_E32 2           ; vdst, src0 (op=0x2A)
+    dd (0x7E005400 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_READFIRSTLANE_B32 2     ; sdst (7-bit), vsrc0 (8-bit VGPR)
+    dd (0x7E000500 | (((%1) & 0x7F) << 17) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_V_RNDNE_F32_E32 2         ; vdst, src0
+    dd (0x7E004700 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_RSQ_F32_E32 2           ; vdst, src0 (op=0x2E)
+    dd (0x7E005C00 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_SIN_F32_E32 2           ; vdst, src0 in TURNS = rad/(2*pi) (op=0x35)
+    dd (0x7E006A00 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_SUBREV_F32_E32 3        ; vdst, src0, vsrc1 -> vsrc1 - src0 (op=0x05)
+    dd ((0x05 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_SUB_F32_E32 3           ; vdst, src0, vsrc1 -> src0 - vsrc1 (op=0x04)
+    dd ((0x04 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_SUB_NC_U32_E32 3        ; vdst, src0, vsrc1 (op=0x26)
+    dd ((0x26 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_XOR_B32_E32 3           ; vdst, src0, vsrc1 (op=0x1D)
+    dd ((0x1D << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+; Composite wave32 all-lane f32 sum.  Sub-macros are byte-identical; the only
+; gfx12-specific piece was s_wait_dscnt, remapped to s_waitcnt lgkmcnt (gfx11
+; has no separate dscnt -- DS ops increment lgkmcnt).  See isa-delta.md S4.
+%macro R4_WAVE32_SUM_F32 2          ; vdst, vtmp
+    R4_V_ADD_F32_DPP     %1, %1, %1, 0x00B1         ; quad_perm:[1,0,3,2] (xor 1)
+    R4_V_ADD_F32_DPP     %1, %1, %1, 0x004E         ; quad_perm:[2,3,0,1] (xor 2)
+    R4_V_ADD_F32_DPP     %1, %1, %1, 0x0164         ; row_xmask:4         (xor 4)
+    R4_V_ADD_F32_DPP     %1, %1, %1, 0x0168         ; row_xmask:8         (xor 8)
+    R4_V_MOV_B32_E32     %2, R_IMM(64)              ; lane 16 * 4 = 64
+    R4_DS_BPERMUTE_B32   %2, %2, %1                 ; lane 0 reads lane 16
+    R11_S_WAITCNT_LGKM   0                  ; gfx11: DS folds into lgkmcnt (no dscnt)
+    R4_V_ADD_F32_E32     %1, R_VSRC(%1), %2
+%endmacro
+
