@@ -31,7 +31,24 @@ Enable the pre-push hook once per clone (hooks live in `hooks/`, tracked):
 git config core.hooksPath hooks
 ```
 
-Every `git push` then runs `scripts/verify.sh` first.
+Every `git push` then runs the pre-push gate first. On a toolchain-less
+workstation (no nasm / llvm-objdump) the full gate is impossible locally, so
+`hooks/pre-push` adapts to the machine (`scripts/prepush.sh decide`):
+
+| Situation | What the hook runs |
+|---|---|
+| `nasm` + `llvm-objdump`/`llvm-mc` available locally (strix host, CI-like box) | the full `scripts/verify.sh` |
+| `PLASM_PREPUSH_REMOTE=<host>` set (e.g. `strix-1`) | the full gate remotely: `scripts/strix/run.sh <host> -- scripts/verify.sh` (the remote opt-in wins even when the local toolchain is present) |
+| otherwise (this repo's default: the agents' workstation) | toolchain-free checks only: `python3 -m unittest discover tests` (toolchain tests skip themselves) + the workflow YAML syntax check, plus a note that the full gate runs in CI and via `scripts/strix/run.sh strix-1 -- scripts/verify.sh` |
+
+To opt into the remote full gate for one shell:
+
+```sh
+export PLASM_PREPUSH_REMOTE=strix-1   # or strix-2
+```
+
+The decision logic is unit-tested (`tests/infra/test_prepush.py`); inspect it
+anytime with `scripts/prepush.sh decide` (prints `full`, `remote`, or `lite`).
 
 ### 2. Pre-submit: `.github/workflows/ci.yml`
 
