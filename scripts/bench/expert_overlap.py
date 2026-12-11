@@ -32,13 +32,12 @@ the measured distinct-expert count.
 
 Usage:
   expert_overlap.py DUMP1.jsonl [DUMP2.jsonl ...] [--batch 1 2 4 8 16]
-      [--json] [--roofline]
+      [--json]
 
-  --roofline prints the calibrated overlap factor and the B=8 ceiling that
-  `scripts/bench/roofline.py --batch 8 --overlap <factor>` would compute.
-
-Stdlib only (plus sibling modules roofline.py / gguf_info.py for --roofline,
-which needs --gguf shards for the byte counts).
+--json emits {n_layers, tokens_per_layer, batches: {B: {mean,
+per_layer}}} for downstream calibration. The calibrated overlap factors
+and the B=8 ceiling derived from real dumps are recorded in
+docs/gfx1151/expert-overlap.md.
 """
 import argparse
 import json

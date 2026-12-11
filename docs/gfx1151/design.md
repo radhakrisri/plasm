@@ -323,6 +323,13 @@ scales) and routed experts (**80.9 MB** each):
   overlap, so **expert-union efficiency is a first-class design topic** (§5,
   §7-F5), and the S3 follow-up must measure the real overlap (§8).
 
+> **S6 (#28) measured it** — see [`expert-overlap.md`](expert-overlap.md):
+> consecutive generated tokens touch **E(8) ≈ 31.0** distinct experts (vs
+> 57.4 independent), i.e. **overlap ≈ 0.47** in `roofline.py` convention,
+> calibrating the B=8 ceiling to **~353 tok/s** (34 % into the 249–553 band).
+> The F5 "≤ 48 distinct/step" dedup target is beaten by natural routing;
+> DFlash2 targets stand.
+
 ```
 $ python3 scripts/bench/roofline.py \
     --gguf Qwen4-35B-A3B-UD-Q4_K_M-0000{1,2}-of-00002.gguf \
@@ -493,8 +500,14 @@ S3, §8 item 0).
 S3 has no data yet; this spike already produced its headline number (§3.2).
 Proposed S3 scope, in order:
 
-0. **Real expert overlap across consecutive tokens** — the input the §4 band and
-   every F5/F6 target depend on. Log the router's top-8 expert ids per token
+0. **Real expert overlap across consecutive tokens** — **done by S6 (#28):**
+   [`expert-overlap.md`](expert-overlap.md) measures E(B) from
+   `ffn_moe_topk` dumps (no source patches) and calibrates
+   `roofline.step_active_bytes(..., overlap)` at **0.47 (B=8)**; per-layer
+   spread is large (2.6× at B=8) but structured by layer index, so F5
+   should budget per-layer slot counts from the per-layer table rather than
+   the average. Original proposal kept below.
+   Log the router's top-8 expert ids per token
    over real prompts (llama.cpp router logging, or a small instrumented run),
    compute the distinct-expert count per consecutive-token window of size 1/4/8,
    feed the amortisation factor into `scripts/bench/roofline.py` (its
