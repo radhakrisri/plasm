@@ -12,7 +12,17 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "bench"))
 sys.path.insert(0, str(REPO_ROOT / "tests" / "bench"))
 
 import gguf_info  # noqa: E402
-import roofline  # noqa: E402
+
+# scripts/bench/roofline.py must not shadow (or be shadowed by) the S5
+# scripts/gfx1151/roofline.py when both test packages run in one process,
+# so load it under a unique module name.
+import importlib.util  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location(
+    "s3_bench_roofline", REPO_ROOT / "scripts" / "bench" / "roofline.py"
+)
+roofline = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(roofline)
 from test_gguf_info import (  # noqa: E402
     build_gguf_file,
     kv_str,
@@ -148,3 +158,68 @@ class SharedExpertTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+def _make_info(n_experts=256, n_active=8):
+    """Synthetic ModelInfo with a plausible MoE split for unit tests."""
+    experts_total = 256 * 1024 * 1024  # routed expert bytes, all layers
+    return roofline.ModelInfo(
+        arch="synthetic",
+        n_layers=40,
+        n_experts=n_experts,
+        n_experts_active=n_active,
+        attn_bytes=200 * 1024 * 1024,
+        experts_total_bytes=experts_total,
+        experts_active_bytes=experts_total * n_active // n_experts,
+        shared_bytes=50 * 1024 * 1024,
+        embedding_bytes=128,
+        output_bytes=64 * 1024,
+        other_bytes=1024,
+        total_bytes=experts_total + 400 * 1024 * 1024,
+    )
+
+
+class TestBatchUnion(unittest.TestCase):
+    """MoE expert-union batch model, mirroring scripts/gfx1151/roofline.py."""
+
+    def test_expected_distinct_experts_single_token(self):
+        self.assertEqual(roofline.expected_distinct_experts(256, 8, 1), 8)
+
+    def test_expected_distinct_experts_b8(self):
+        # E = N * (1 - (1 - K/N)^B); N=256, K=8, B=8 -> ~57.4
+        e = roofline.expected_distinct_experts(256, 8, 8)
+        self.assertAlmostEqual(e, 57.4, delta=0.5)
+
+    def test_expected_distinct_experts_monotonic_bounded(self):
+        prev = 8
+        for b in range(2, 64):
+            e = roofline.expected_distinct_experts(256, 8, b)
+            self.assertGreaterEqual(e, prev)
+            self.assertLessEqual(e, 256)
+            prev = e
+
+    def test_step_bytes_batch1_equals_active(self):
+        info = _make_info(n_experts=256, n_active=8)
+        self.assertEqual(
+            roofline.step_active_bytes(info, batch=1),
+            info.active_bytes_per_token,
+        )
+
+    def test_step_bytes_full_overlap_scales_linearly(self):
+        info = _make_info(n_experts=256, n_active=8)
+        b1 = roofline.step_active_bytes(info, batch=1, overlap=0.0)
+        b8 = roofline.step_active_bytes(info, batch=8, overlap=0.0)
+        self.assertEqual(b1, b8)
+
+    def test_step_bytes_independent_union_larger_than_single(self):
+        info = _make_info(n_experts=256, n_active=8)
+        b8 = roofline.step_active_bytes(info, batch=8, overlap=1.0)
+        self.assertGreater(b8, info.active_bytes_per_token)
+        self.assertLess(b8, 8 * info.active_bytes_per_token)
+
+    def test_batch_ceiling_sublinear(self):
+        info = _make_info(n_experts=256, n_active=8)
+        bw = 224.29e9
+        c1 = roofline.batch_ceiling_tps(bw, info, batch=1)
+        c8 = roofline.batch_ceiling_tps(bw, info, batch=8, overlap=1.0)
+        self.assertGreater(c8, c1)
+        self.assertLess(c8, 8 * c1)

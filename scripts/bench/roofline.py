@@ -170,12 +170,61 @@ def decode_ceiling_tps(bandwidth_bytes_per_s: float, bytes_per_token: float) -> 
     return bandwidth_bytes_per_s / bytes_per_token
 
 
+# --------------------------------------------------------------------------
+# MoE expert-union batch model (mirrors scripts/gfx1151/roofline.py, S5)
+# --------------------------------------------------------------------------
+def expected_distinct_experts(n_expert: int, n_active: int, batch: int) -> float:
+    """Expected distinct experts touched by `batch` tokens under uniform
+    independent routing: E = N * (1 - (1 - K/N)^B).
+
+    Qwen4-35B-A3B: N=256, K=8 -> E(8) ~= 57.4, i.e. ~7.2x the routed bytes
+    of a single token's expert set per verify step.
+    """
+    if batch < 1:
+        raise ValueError("batch must be >= 1")
+    if n_active >= n_expert:
+        return float(n_expert)
+    return n_expert * (1.0 - (1.0 - n_active / n_expert) ** batch)
+
+
+def step_active_bytes(info: ModelInfo, batch: int = 1, overlap: float = 1.0) -> float:
+    """Weight bytes read per verify step of `batch` tokens.
+
+    `overlap` is the fraction of INDEPENDENT routing (review convention,
+    same as S5): 1.0 -> independent union bound (E(B) distinct experts);
+    0.0 -> full overlap (all tokens share one K-expert set). Only the
+    routed-expert stream scales; shared experts and all non-expert weights
+    are read once per step regardless of routing.
+    """
+    if batch < 1:
+        raise ValueError("batch must be >= 1")
+    if info.n_experts > 1:
+        e = expected_distinct_experts(info.n_experts, info.n_experts_active, batch)
+        eff = info.n_experts_active * (1.0 - overlap) + e * overlap
+        non_expert = info.active_bytes_per_token - info.experts_active_bytes
+        routed = info.experts_total_bytes * int(round(eff)) // info.n_experts
+        return non_expert + routed
+    # dense (or no routed experts): one weight stream per step
+    return info.active_bytes_per_token
+
+
+def batch_ceiling_tps(
+    bandwidth_bytes_per_s: float, info: ModelInfo, batch: int = 1, overlap: float = 1.0
+) -> float:
+    """Bandwidth ceiling in tok/s for a `batch`-wide verify step."""
+    return bandwidth_bytes_per_s / step_active_bytes(info, batch, overlap) * batch
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--gguf", required=True, help="path to a GGUF shard")
     ap.add_argument("--bandwidth-gbs", type=float, help="measured read bandwidth, GB/s (1e9)")
     ap.add_argument("--bandwidth-gibs", type=float, help="measured read bandwidth, GiB/s (2^30)")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--batch", type=int, default=1,
+                    help="verify-step width for the MoE expert-union bound")
+    ap.add_argument("--overlap", type=float, default=1.0,
+                    help="fraction of independent routing (1.0 = union bound)")
     args = ap.parse_args(argv)
 
     info = analyze(gguf_info.parse_path(args.gguf))
@@ -185,6 +234,13 @@ def main(argv=None):
         bw = (args.bandwidth_gbs or 0) * 1e9 + (args.bandwidth_gibs or 0) * 2**30
         d["bandwidth_bytes_per_s"] = bw
         d["decode_ceiling_tps"] = decode_ceiling_tps(bw, info.active_bytes_per_token)
+        if args.batch != 1 or args.overlap != 1.0:
+            step = step_active_bytes(info, args.batch, args.overlap)
+            d["batch"] = args.batch
+            d["overlap"] = args.overlap
+            d["step_active_bytes"] = step
+            d["batch_ceiling_tps"] = batch_ceiling_tps(bw, info, args.batch,
+                                                       args.overlap)
     if args.json:
         print(json.dumps(d, indent=2))
     else:
