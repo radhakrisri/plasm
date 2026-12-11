@@ -12,17 +12,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "bench"))
 sys.path.insert(0, str(REPO_ROOT / "tests" / "bench"))
 
 import gguf_info  # noqa: E402
-
-# scripts/bench/roofline.py must not shadow (or be shadowed by) the S5
-# scripts/gfx1151/roofline.py when both test packages run in one process,
-# so load it under a unique module name.
-import importlib.util  # noqa: E402
-
-_spec = importlib.util.spec_from_file_location(
-    "s3_bench_roofline", REPO_ROOT / "scripts" / "bench" / "roofline.py"
-)
-roofline = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(roofline)
+import roofline  # noqa: E402  (single roofline script since D1/#29)
 from test_gguf_info import (  # noqa: E402
     build_gguf_file,
     kv_str,
@@ -179,7 +169,7 @@ def _make_info(n_experts=256, n_active=8):
 
 
 class TestBatchUnion(unittest.TestCase):
-    """MoE expert-union batch model, mirroring scripts/gfx1151/roofline.py."""
+    """MoE expert-union batch model (S5, folded into this script by D1)."""
 
     def test_expected_distinct_experts_single_token(self):
         self.assertEqual(roofline.expected_distinct_experts(256, 8, 1), 8)
@@ -223,3 +213,133 @@ class TestBatchUnion(unittest.TestCase):
         c8 = roofline.batch_ceiling_tps(bw, info, batch=8, overlap=1.0)
         self.assertGreater(c8, c1)
         self.assertLess(c8, 8 * c1)
+
+
+# ---------------------------------------------------------------------------
+# D1 (#29): the S5 scripts/gfx1151/roofline.py is folded into this script so
+# the roofline takes bytes from the GGUF (scripts/bench/gguf_info.py) instead
+# of an assumed uniform bpw. The bw_probe parsing and the roofline table move
+# here; scripts/gfx1151/roofline.py is deleted.
+# ---------------------------------------------------------------------------
+BW_PROBE_OUT = """\
+BW_PROBE v1 device="AMD Radeon 8060S Graphics" arch=gfx1151
+BW_PROBE buf_bytes=2147483648 iters=32 waves_per_cu=16
+BW_PROBE read_gbps=204.31 read_gbps_best=207.90
+BW_PROBE write_gbps=171.02
+BW_PROBE copy_gbps=168.55
+BW_PROBE done rc=0
+"""
+
+BW_PROBE_OUT_NOISY = """\
+hipErrorNoDevice: no devices
+BW_PROBE v1 device="AMD Radeon 8060S Graphics" arch=gfx1151
+BW_PROBE read_gbps=199.00 read_gbps_best=205.50
+BW_PROBE write_gbps=170.00
+BW_PROBE done rc=0
+"""
+
+
+class TestParseBwProbe(unittest.TestCase):
+    def test_parse_fields(self):
+        m = roofline.parse_bw_probe(BW_PROBE_OUT)
+        self.assertEqual(m["read_gbps"], 204.31)
+        self.assertEqual(m["read_gbps_best"], 207.90)
+        self.assertEqual(m["write_gbps"], 171.02)
+        self.assertEqual(m["copy_gbps"], 168.55)
+        self.assertEqual(m["buf_bytes"], 2147483648)
+        self.assertEqual(m["iters"], 32)
+        self.assertEqual(m["arch"], "gfx1151")
+
+    def test_parse_tolerates_noise(self):
+        m = roofline.parse_bw_probe(BW_PROBE_OUT_NOISY)
+        self.assertEqual(m["read_gbps"], 199.00)
+        self.assertEqual(m["read_gbps_best"], 205.50)
+
+    def test_parse_missing_raises(self):
+        with self.assertRaises(roofline.BwProbeError):
+            roofline.parse_bw_probe("hipErrorNoDevice: no devices\n")
+
+
+class TestMoeTable(unittest.TestCase):
+    """format_moe_table(): the doc table, now from GGUF-measured bytes."""
+
+    def test_table_columns_and_header(self):
+        tbl = roofline.format_moe_table(
+            _make_info(), [(224.29, "bw_probe strix-1 measured")])
+        self.assertIn("B=1", tbl)
+        self.assertIn("indep", tbl)
+        self.assertIn("overlap", tbl)
+        self.assertIn("224.29", tbl)
+        self.assertIn("bw_probe strix-1 measured", tbl)
+        # E(8) ~ 57.4 distinct experts of 256 in the step-bytes header
+        self.assertIn("57.4", tbl)
+
+    def test_table_ceilings_match_model_functions(self):
+        info = _make_info(n_experts=256, n_active=8)
+        bw = 224.29
+        tbl = roofline.format_moe_table(info, [(bw, "x")])
+        c1 = roofline.batch_ceiling_tps(bw * 1e9, info, batch=1)
+        c8i = roofline.batch_ceiling_tps(bw * 1e9, info, batch=8, overlap=1.0)
+        c8o = roofline.batch_ceiling_tps(bw * 1e9, info, batch=8, overlap=0.0)
+        for c in (c1, c8i, c8o):
+            self.assertIn(f"{c:.1f}", tbl)
+
+    def test_table_uses_gguf_bytes_not_bpw(self):
+        # The whole point of D1: bytes come from the GGUF tensor table, not
+        # an assumed uniform bpw. Adding non-expert bytes (attn) must lower
+        # the B=1 ceiling by exactly that byte share, and the B=8 independent
+        # bound (which also scales routed-expert bytes) must move less.
+        info_a = _make_info()
+        info_b = _make_info()
+        info_b.attn_bytes *= 2
+        bw = 224.29e9
+        c1a = roofline.batch_ceiling_tps(bw, info_a, batch=1)
+        c1b = roofline.batch_ceiling_tps(bw, info_b, batch=1)
+        self.assertLess(c1b, c1a)
+        # 1/ceiling is linear in active bytes: the drop equals attn's share
+        self.assertAlmostEqual(
+            1.0 / c1b, 1.0 / c1a + info_a.attn_bytes / bw,
+            delta=(1.0 / c1a) * 1e-9)
+        # ... and the table rows are formatted from those same numbers
+        ta = roofline.format_moe_table(info_a, [(224.29, "a")])
+        tb = roofline.format_moe_table(info_b, [(224.29, "b")])
+        self.assertIn(f"{c1a:.1f}", ta)
+        self.assertIn(f"{c1b:.1f}", tb)
+
+
+class TestTableCli(unittest.TestCase):
+    """`roofline.py --gguf ... --table --measured ... --parse ...` end to end."""
+
+    def _run_main(self, argv):
+        import contextlib
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            gguf_path = str(Path(td) / "model.gguf")
+            Path(gguf_path).write_bytes(synthetic_model())
+            probe_path = str(Path(td) / "bw_probe.txt")
+            Path(probe_path).write_text(BW_PROBE_OUT)
+            argv = [a.replace("@GGUF@", gguf_path)
+                     .replace("@PROBE@", probe_path) for a in argv]
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = roofline.main(argv)
+            self.assertEqual(rc, 0)
+            return buf.getvalue()
+
+    def test_table_mode_with_parse_and_measured(self):
+        out = self._run_main([
+            "--gguf", "@GGUF@", "--table",
+            "--parse", "@PROBE@", "--measured", "224.29",
+        ])
+        self.assertIn("B=1", out)
+        self.assertIn("indep", out)
+        self.assertIn("overlap", out)
+        self.assertIn("204.31", out)   # bw_probe median row
+        self.assertIn("207.90", out)   # bw_probe best row
+        self.assertIn("224.29", out)   # --measured row
+
+    def test_table_mode_requires_gguf(self):
+        with self.assertRaises(SystemExit):
+            self._run_main(["--table", "--measured", "224.29"])
+
