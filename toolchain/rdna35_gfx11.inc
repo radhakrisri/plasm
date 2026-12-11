@@ -636,3 +636,61 @@
     R4_V_ADD_F32_E32     %1, R_VSRC(%1), %2
 %endmacro
 
+
+; =====================================================================
+; BATCH 5 (design 6.2/6.3): dot4 i8 re-derivation, classic min/max, WMMA
+; =====================================================================
+
+; v_dot4_i32_i8 (design 6.3).  gfx12's R4_V_DOT4_I32_I8 encodes iu8 + neg_lo
+; via the 0x78000000 dw1 bits (isa-delta 4.7); gfx1151 instead has a NATIVE
+; signed v_dot4_i32_i8.  This re-derives the macro on the llvm-mc-native gfx11
+; encoding so kernels calling R4_V_DOT4_I32_I8 get correct signed-i8
+; semantics on gfx1151 (the 544 gfx12 call sites must be re-verified for sign
+; handling in F3).  Verified byte-for-byte against llvm-mc gfx1151.
+;   dw0 = 0xCC164000 | dst
+;   dw1 = 0x7C020100 | (src2 << 18) | (src1 << 9) | src0
+;   fields: src0=bits[7:0], src1=bits[16:9], src2=bits[25:18]; the base
+;   carries constant 1-bits at 8, 17 and 26.
+%macro R4_V_DOT4_I32_I8 4           ; vdst, src0(i8x4), src1(i8x4), src2(i32)
+    dd (0xCC164000 | ((%1) & 0xFF))
+    dd (0x7C020100 | (((%4) & 0xFF) << 18) | (((%3) & 0xFF) << 9) | ((%2) & 0xFF))
+%endmacro
+
+
+; v_min_f32 / v_max_f32 (classic, design 6.2).  gfx1151 has NO
+; v_min_num_f32/v_max_num_f32 (llvm-mc rejects them); it offers only the
+; CLASSIC v_min_f32/v_max_f32, which have DIFFERENT NaN semantics (classic
+; propagates NaN, the NUM variants ignore it).  Kernels written against the
+; gfx12 NUM variants must clamp explicitly on gfx11 (isa-delta 4.8).
+;   dw0 = (op << 25) | 0x100 | (dst << 17) | (src1 << 9) | src0
+;   op = 0x0F (min) / 0x10 (max); the 0x100 constant bit distinguishes these
+;   from the gfx12 NUM encodings (which use a 9-bit src0 field).
+%macro R11_V_MIN_F32_E32 3          ; vdst, src0, vsrc1 (op=0x0F)
+    dd ((0x0F << 25) | 0x100 | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R11_V_MAX_F32_E32 3          ; vdst, src0, vsrc1 (op=0x10)
+    dd ((0x10 << 25) | 0x100 | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0xFF))
+%endmacro
+
+
+; WMMA iu8 / iu4 (design 6.2, isa-delta 4.9).  gfx1151 WMMA fragment layout
+; differs from gfx12: iu8 uses 4-VGPR A/B fragments (gfx12 uses 2), and iu4
+; (opcode 0xCC45) is gfx1151-only.  gfx1151 also requires a 4th immediate
+; operand.  iu8 and iu4 share the dw1 layout; only the dw0 opcode nibble
+; differs.  Verified byte-for-byte against llvm-mc gfx1151.
+;   dw0 = 0xCC444000 (iu8) / 0xCC454000 (iu4) | dst
+;   dw1 = 0x1A020100 | (imm << 18) | (B << 9) | A
+;   fields: A=bits[7:0], B=bits[16:9], imm=bits[26:18].
+%macro R11_V_WMMA_I32_16X16X16_IU8 4 ; vdst(8 VGPRs), vA(4 VGPRs), vB(4 VGPRs), imm
+    dd (0xCC444000 | ((%1) & 0xFF))
+    dd (0x1A020100 | (((%4) & 0x1FF) << 18) | (((%3) & 0xFF) << 9) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R11_V_WMMA_I32_16X16X16_IU4 4 ; vdst(8 VGPRs), vA(2 VGPRs), vB(2 VGPRs), imm
+    dd (0xCC454000 | ((%1) & 0xFF))
+    dd (0x1A020100 | (((%4) & 0x1FF) << 18) | (((%3) & 0xFF) << 9) | ((%2) & 0xFF))
+%endmacro
+
