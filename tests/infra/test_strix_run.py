@@ -16,9 +16,9 @@ RUN_SH = REPO_ROOT / "scripts" / "strix" / "run.sh"
 
 STUB_TEMPLATE = """\
 #!/bin/sh
-# stub {tool}: log argv one-per-line, then env-var-driven exit code
-printf '%s\\n' "$@" >> "$STUB_LOG_DIR/{tool}-argv"
-exit "${STUB_{tool_upper}_EXIT:-0}"
+# stub @@TOOL@@: log argv one-per-line, then env-var-driven exit code
+printf '%s\\n' "$@" >> "$STUB_LOG_DIR/@@TOOL@@-argv"
+exit "${STUB_@@TOOL_UPPER@@_EXIT:-0}"
 """
 
 
@@ -43,7 +43,9 @@ class RunShTest(unittest.TestCase):
         self.stubdir.mkdir()
         for tool in ("ssh", "rsync"):
             p = self.stubdir / tool
-            p.write_text(STUB_TEMPLATE.format(tool=tool, tool_upper=tool.upper()))
+            p.write_text(STUB_TEMPLATE
+                         .replace("@@TOOL_UPPER@@", tool.upper())
+                         .replace("@@TOOL@@", tool))
             p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         self.logdir = self.root / "log"
         self.logdir.mkdir()
@@ -84,9 +86,10 @@ class RunShTest(unittest.TestCase):
         ssh = self._argv_log("ssh")
         self.assertEqual(ssh[0], "strix-1")
         remote = ssh[1]
-        self.assertIn("PLASM_MODEL_DIR=/srv/plasm/models", remote)
-        self.assertIn("~/work/test-branch", remote)
-        self.assertIn("make -j verify", remote)
+        norm = remote.replace("'", "").replace('"', "")  # quote noise -> logical command
+        self.assertIn("PLASM_MODEL_DIR=/srv/plasm/models", norm)
+        self.assertIn("cd -- $HOME/work/test-branch", norm)
+        self.assertIn("make -j verify", norm)
         self.assertNotIn("flock", remote)
 
     def test_gpu_flag_wraps_in_flock(self):
@@ -94,11 +97,37 @@ class RunShTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         ssh = self._argv_log("ssh")
         remote = ssh[1]
+        norm = remote.replace("'", "").replace('"', "")
         self.assertIn("flock /srv/plasm/gpu.lock", remote)
-        self.assertIn("PLASM_MODEL_DIR=/srv/plasm/models", remote)
-        self.assertIn("echo hi there", remote)
+        self.assertIn("PLASM_MODEL_DIR=/srv/plasm/models", norm)
+        self.assertIn("echo hi there", norm)
         # the flock wrap must come before the workdir cd chain
         self.assertTrue(remote.startswith("flock "), remote)
+
+    def test_flock_wrapped_command_executes_correctly(self):
+        # Take the exact --gpu remote command run.sh built and execute it
+        # locally (stub flock, fake $HOME) to prove the quoting survives
+        # remote-shell parsing with the right cwd, env and argv.
+        r = self._run("strix-1", "--gpu", "--", "sh", "-c",
+                      "pwd; echo $PLASM_MODEL_DIR; echo a b")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        remote = self._argv_log("ssh")[1]
+        self.assertTrue(remote.startswith("flock /srv/plasm/gpu.lock "))
+
+        home = self.root / "home"
+        workdir = home / "work" / "test-branch"
+        workdir.mkdir(parents=True)
+        flock_stub = self.stubdir / "flock"
+        flock_stub.write_text('#!/bin/sh\nshift\nexec "$@"\n')  # drop lockfile arg
+        flock_stub.chmod(flock_stub.stat().st_mode | stat.S_IXUSR)
+        env = dict(os.environ)
+        env["PATH"] = f"{self.stubdir}:{env['PATH']}"
+        env["HOME"] = str(home)
+        out = subprocess.run(["bash", "-c", remote], env=env,
+                             capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.splitlines(),
+                         [str(workdir), "/srv/plasm/models", "a b"])
 
     def test_exit_code_propagates_from_ssh(self):
         r = self._run("strix-1", "--", "false", env_extra={"STUB_SSH_EXIT": "42"})
