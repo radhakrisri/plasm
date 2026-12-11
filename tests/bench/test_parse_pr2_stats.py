@@ -16,24 +16,22 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "bench"))
 import parse_pr2_stats  # noqa: E402
 
 
-# One decode run of kernels/gfx1151/qwen4/build/qwen4_kfd (stats block at the
-# end of stdout, after the generated text).
+# One decode run of kernels/gfx1151/qwen4/build/qwen4_kfd. The engine prints
+# the stats as ONE line (double-space separated), after the generated text.
 QWEN4_RUN = """\
+=== QWEN4-35B-A3B PURE-NASM RDNA3.5 (gfx1151) ZERO-LIBC /dev/kfd ENGINE ===
+QWEN4-KFD: uploading 21.7 GiB weights to Navi 48 VRAM...
+QWEN4-KFD: VRAM upload complete! Shard 2 Engram (11.5 GiB) mmap-ed in host RAM.
+Prompt: Explain in two sentences what a GPU does.
 Prefilling prompt tokens...
-Generated text: The capital of France is Paris. It is also the largest city in the country.
-Decoded tokens: 80
-  Decode time (ms): 987
-  Speed (tok/s x100): 8105
-  MTP steps: 76
-  Avg tok/step (x100): 105
+--- Output ---
+A GPU is a specialized electronic circuit. It performs massive parallel computations.
+--------------
+Decoded tokens: 64  Decode time (ms): 801  Speed (tok/s x100): 7990  MTP steps: 32  Avg tok/step (x100): 200
 """
 
 QWEN4_RUN_2 = """\
-Decoded tokens: 42
-  Decode time (ms): 1005
-  Speed (tok/s x100): 4179
-  MTP steps: 40
-  Avg tok/step (x100): 104
+Decoded tokens: 42  Decode time (ms): 1005  Speed (tok/s x100): 4179  MTP steps: 40  Avg tok/step (x100): 104
 """
 
 
@@ -42,12 +40,12 @@ class TestParseQwen4Stats(unittest.TestCase):
         runs = parse_pr2_stats.parse_qwen4_stats(QWEN4_RUN)
         self.assertEqual(len(runs), 1)
         r = runs[0]
-        self.assertEqual(r["tokens"], 80)
-        self.assertEqual(r["decode_ms"], 987)
+        self.assertEqual(r["tokens"], 64)
+        self.assertEqual(r["decode_ms"], 801)
         # x100 fixed-point on the wire, float tok/s out
-        self.assertAlmostEqual(r["tps"], 81.05)
-        self.assertEqual(r["mtp_steps"], 76)
-        self.assertAlmostEqual(r["tok_per_step"], 1.05)
+        self.assertAlmostEqual(r["tps"], 79.90)
+        self.assertEqual(r["mtp_steps"], 32)
+        self.assertAlmostEqual(r["tok_per_step"], 2.00)
 
     def test_multiple_runs_kept_in_order(self):
         runs = parse_pr2_stats.parse_qwen4_stats(QWEN4_RUN + QWEN4_RUN_2)
@@ -59,7 +57,7 @@ class TestParseQwen4Stats(unittest.TestCase):
         # Speed (tok/s x100) must equal tokens*100000/decode_ms as the engine
         # computes it (integer division); the parser must not recompute it.
         runs = parse_pr2_stats.parse_qwen4_stats(QWEN4_RUN)
-        expected = 80 * 100000 // 987  # = 8105
+        expected = 64 * 100000 // 801  # = 7990
         self.assertEqual(int(round(runs[0]["tps"] * 100)), expected)
 
     def test_no_stats_block_returns_empty(self):
@@ -67,8 +65,19 @@ class TestParseQwen4Stats(unittest.TestCase):
 
     def test_partial_block_is_not_a_run(self):
         # A truncated run (crash mid-stats) must not yield a half-run.
-        partial = "Decoded tokens: 80\n  Decode time (ms): 987\n"
+        partial = "Decoded tokens: 80  Decode time (ms): 987\n"
         self.assertEqual(parse_pr2_stats.parse_qwen4_stats(partial), [])
+
+    def test_multiline_layout_is_rejected(self):
+        # The engine prints one line; a hand-wrapped block is not real output.
+        wrapped = (
+            "Decoded tokens: 80\n"
+            "  Decode time (ms): 987\n"
+            "  Speed (tok/s x100): 8105\n"
+            "  MTP steps: 76\n"
+            "  Avg tok/step (x100): 105\n"
+        )
+        self.assertEqual(parse_pr2_stats.parse_qwen4_stats(wrapped), [])
 
     def test_stats_without_generated_text(self):
         # MTP-off / error paths may print stats with no "Generated text" line.
@@ -123,11 +132,11 @@ class TestSummarize(unittest.TestCase):
         )
         s = parse_pr2_stats.summarize(runs)
         self.assertEqual(s["runs"], 3)
-        self.assertAlmostEqual(s["tps_mean"], (81.05 * 2 + 41.79) / 3)
+        self.assertAlmostEqual(s["tps_mean"], (79.90 * 2 + 41.79) / 3)
         self.assertAlmostEqual(s["tps_min"], 41.79)
-        self.assertAlmostEqual(s["tps_max"], 81.05)
+        self.assertAlmostEqual(s["tps_max"], 79.90)
         self.assertGreaterEqual(s["tps_stddev"], 0.0)
-        self.assertAlmostEqual(s["tok_per_step_mean"], (1.05 * 2 + 1.04) / 3)
+        self.assertAlmostEqual(s["tok_per_step_mean"], (2.00 * 2 + 1.04) / 3)
 
     def test_empty_raises(self):
         with self.assertRaises(ValueError):

@@ -6,13 +6,12 @@ zero-libc assembly binaries that print plain, unframed lines:
 
 * ``kfd_smoke``      — ``*** KFD-GFX1201 SMOKE PASS: ... ***`` or ``FAIL stage=...``
 * ``dense/test_kernels`` — ``TEST-GFX1201: all 8 kernels completed ...`` or FAIL
-* ``qwen4/qwen4_kfd`` — a stats block at the end of each decode run::
+* ``qwen4/qwen4_kfd`` — a stats line at the end of each decode run::
 
-      Decoded tokens: 80
-        Decode time (ms): 987
-        Speed (tok/s x100): 8105
-        MTP steps: 76
-        Avg tok/step (x100): 105
+      Decoded tokens: 64  Decode time (ms): 801  Speed (tok/s x100): 7990  MTP steps: 32  Avg tok/step (x100): 200
+
+  One line, double-space separated (each field is a separate zero-libc
+  print with no newline).
 
   ``Speed (tok/s x100)`` and ``Avg tok/step (x100)`` are the engine's own
   integer x100 fixed-point values (tok/s*100 = tokens*100000/decode_ms,
@@ -29,14 +28,15 @@ import math
 import re
 import sys
 
-# A stats run is complete only when all five lines are present, in order;
-# a crash mid-block must not yield a half-run.
+# A stats run is complete only when all five fields are present, on ONE line
+# (the engine prints them double-space separated, no newlines); a crash
+# mid-line must not yield a half-run.
 _QWEN4_RUN_RE = re.compile(
-    r"^Decoded tokens: (\d+)\n"
-    r"^  Decode time \(ms\): (\d+)\n"
-    r"^  Speed \(tok/s x100\): (\d+)\n"
-    r"^  MTP steps: (\d+)\n"
-    r"^  Avg tok/step \(x100\): (\d+)",
+    r"^Decoded tokens: (\d+)"
+    r"  Decode time \(ms\): (\d+)"
+    r"  Speed \(tok/s x100\): (\d+)"
+    r"  MTP steps: (\d+)"
+    r"  Avg tok/step \(x100\): (\d+)",
     re.MULTILINE,
 )
 
