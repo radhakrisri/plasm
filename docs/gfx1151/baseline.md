@@ -15,7 +15,8 @@ Stdlib-only Python with unit tests (`python3 -m unittest discover tests`):
   ggml quant block-layout table incl. the IQ4_XS/IQ4_NL blocks used by
   UD-Q4_K_M; `merge_ggufs()` joins split-GGUF shards).
 - `roofline.py` — active-parameter bytes per decoded token for MoE GGUFs
-  (expert-union batch model mirroring `scripts/gfx1151/roofline.py`, S5)
+  (expert-union batch model from S5; since D1 #29 this is the single roofline
+  script — `scripts/gfx1151/roofline.py` was merged into it and deleted)
   and the decode ceiling `tok/s = bandwidth / bytes_per_token`.
 - `parse_llama_bench.py` — header-driven parser for
   `llama-bench --output-format csv`, per-test repetition summaries.
@@ -197,7 +198,7 @@ Splitting the 3.243 GB: non-expert active stream **2.596 GB** vs S5's idealised
 Q8_0/F32 attention-and-head storage. Effect on the ceiling: **125.0 → 69.16
 tok/s (−44.7 %)**; measured llama.cpp decode (44.51 tok/s) is 64.4 % of the
 GGUF-measured ceiling but only 35.6 % of S5's idealised one. `design.md` §4
-should quote the GGUF-measured row as the ceiling for this binary.
+(D1-corrected) now quotes the GGUF-measured row as the ceiling for this binary.
 
 At B=1 ~36 % of the weight-stream budget is lost to kernel launch / gather /
 router / non-weight overhead — the headroom the gfx1201-style kernels chase.
@@ -217,13 +218,14 @@ patching llama.cpp is out of scope for S3 (owner constraint). No draft model
 is present on strix-2 for speculative decode either. Follow-up: measure the
 overlap with a router-dump build or via the plasm kernels' own dedup counters
 (`k_moe_dedup_b4`), then feed it into `step_active_bytes(..., overlap=…)`;
-the bounds in `design.md` §4 (15–48 % efficiency band) already frame the
-answer.
+the bounds in `design.md` §4 (D1-corrected: 27–62 % efficiency band) already
+frame the answer.
 
 ### 4.4 Upstream R9700 comparison
 
 `docs/gfx1151/design.md` §4 already tabulates the upstream README engines
-against the S5 param-count roofline at 640 GB/s (B=8: ~46–48 % of the
+against the roofline at 640 GB/s (D1 #29 recomputes it from the GGUF-measured
+bytes: B=8 lands at ~27–28 % of the full-overlap bound and ~59–62 % of the
 independent-routing bound). Those runs use EXL3/other quant formats that
 `gguf_info.py` does not parse, so no GGUF-based recomputation is offered
 here; the tooling gap (an EXL3 tensor reader) is a follow-up, not a blocker
