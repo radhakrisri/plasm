@@ -1,3 +1,6 @@
+# Local dev environment (host details; never committed)
+devenv.yaml
+
 # Build artifacts
 build/
 **/build/
