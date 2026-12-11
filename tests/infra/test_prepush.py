@@ -192,6 +192,19 @@ class PrepushRemoteRunTests(unittest.TestCase):
             "rsync",
             '#!/bin/sh\necho "rsync $@" >> "$CALLS_FILE"\nexit 0\n',
         )
+        # Stub git: CI containers reject the checkout ("dubious ownership"),
+        # and run.sh only needs `rev-parse --show-toplevel` / `--abbrev-ref
+        # HEAD`.  Never touch real git in this test.
+        write_stub(
+            self.stub_bin,
+            "git",
+            '#!/bin/sh\nfor a in "$@"; do\n'
+            '  case "$a" in\n'
+            '    --show-toplevel) echo "${STUB_REPO:?}"; exit 0 ;;\n'
+            '    --abbrev-ref) echo "stub-branch"; exit 0 ;;\n'
+            '  esac\n'
+            'done\nexit 0\n',
+        )
 
     def test_remote_delegates_to_strix_run(self):
         env = {
@@ -199,6 +212,7 @@ class PrepushRemoteRunTests(unittest.TestCase):
             "PLASM_ROCM_LLVM_DIR": self.rocm_dir,
             "PLASM_PREPUSH_REMOTE": "strix-1",
             "CALLS_FILE": self.calls,
+            "STUB_REPO": REPO_ROOT,
         }
         proc = subprocess.run(
             ["/bin/bash", PREPUSH],

@@ -3,6 +3,7 @@
 GGUF and the decode ceiling arithmetic. Stdlib only, no GPU.
 """
 import struct
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -322,7 +323,8 @@ class TestTableCli(unittest.TestCase):
             argv = [a.replace("@GGUF@", gguf_path)
                      .replace("@PROBE@", probe_path) for a in argv]
             buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
+            err = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
                 rc = roofline.main(argv)
             self.assertEqual(rc, 0)
             return buf.getvalue()
@@ -342,4 +344,20 @@ class TestTableCli(unittest.TestCase):
     def test_table_mode_requires_gguf(self):
         with self.assertRaises(SystemExit):
             self._run_main(["--table", "--measured", "224.29"])
+
+    def test_argparse_errors_do_not_leak_to_stderr(self):
+        """Discovery must stay quiet: argparse usage must not hit stderr.
+
+        Regression guard: `test_table_mode_requires_gguf` used to print the
+        full argparse usage block into `python3 -m unittest discover tests`
+        output, which reads like a gate failure.
+        """
+        proc = subprocess.run(
+            [sys.executable, "-m", "unittest",
+             "bench.test_roofline.TestTableCli.test_table_mode_requires_gguf"],
+            capture_output=True, text=True, cwd=str(REPO_ROOT / "tests"),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertNotIn("usage:", proc.stderr)
+        self.assertNotIn("--gguf", proc.stderr)
 
