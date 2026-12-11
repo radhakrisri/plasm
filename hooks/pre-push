@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# pre-push hook: run the repo gate before pushing, adapted to this machine.
+# Enable with:  git config core.hooksPath hooks
+#
+# Behaviour (see scripts/prepush.sh):
+#   * full local toolchain (nasm + llvm-objdump/llvm-mc) -> scripts/verify.sh
+#   * PLASM_PREPUSH_REMOTE=<host> set                    -> full gate on that
+#     Strix Halo host via scripts/strix/run.sh
+#   * otherwise (toolchain-less workstation)              -> toolchain-free
+#     checks only (unit tests + workflow YAML syntax); the full gate runs in
+#     CI and via scripts/strix/run.sh strix-1 -- scripts/verify.sh
+exec "$(git rev-parse --show-toplevel)/scripts/prepush.sh"

@@ -1,0 +1,52 @@
+# S7 spike: build upstream PR powderluv/plasm#2 (johnlockejrr/plasm
+# `gfx1151-port`, MIT, by johnlockejrr) for gfx1151 / Strix Halo.
+#
+# Their code is NOT modified and NOT committed into this repo: the sources
+# are cloned from the author's fork at a pinned SHA and built here, in a
+# rootless Podman container (no host installs — owner decision, see
+# docs/gfx1151/baseline.md §2.1). The pinned SHA is recorded in
+# docs/gfx1151/baseline-upstream-pr2.md.
+#
+# Build on a strix host (as the unprivileged user):
+#   podman build -t s7-pr2-bench -f scripts/bench/upstream-pr2/Containerfile .
+# Run via scripts/bench/upstream-pr2/run.sh (GPU lock + devices).
+#
+# The build also runs their static verification (`make verify` in
+# kernels/gfx1151{,/dense,/qwen4}), which needs llvm-objdump; their
+# toolchain/rdna.py defaults to the ROCm path, so the distro llvm-objdump
+# is symlinked there instead of patching their tree.
+ARG PR2_REPO=https://github.com/johnlockejrr/plasm
+ARG PR2_SHA=0f3fe70f302f164a11ec9111557cd2838665f95f
+
+FROM docker.io/library/ubuntu:26.04
+
+ARG PR2_REPO
+ARG PR2_SHA
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates git nasm gcc make binutils python3 llvm \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/rocm/llvm/bin \
+    && ln -s "$(command -v llvm-objdump)" /opt/rocm/llvm/bin/llvm-objdump
+
+RUN git clone "${PR2_REPO}" /opt/plasm \
+    && git -C /opt/plasm checkout --detach "${PR2_SHA}" \
+    && git -C /opt/plasm rev-parse HEAD
+
+WORKDIR /opt/plasm/kernels/gfx1151
+
+# Static verify + build: kfd_smoke, dense test_kernels, qwen4_kfd (MTP_K=3,
+# their default), and an MTP-off variant (MTP_K=0) kept aside in /opt/bin.
+# No GPU is touched here; hardware runs happen via run.sh under the lock.
+RUN make verify \
+    && make -C dense verify \
+    && make -C qwen4 verify \
+    && mkdir -p /opt/bin \
+    && cp qwen4/build/qwen4_kfd /opt/bin/qwen4_kfd_mtp3 \
+    && make -C qwen4 clean \
+    && make -C qwen4 MTP_K=0 all \
+    && cp qwen4/build/qwen4_kfd /opt/bin/qwen4_kfd_mtp0
+
+WORKDIR /opt/plasm/kernels/gfx1151
+ENTRYPOINT ["/bin/bash", "-c"]

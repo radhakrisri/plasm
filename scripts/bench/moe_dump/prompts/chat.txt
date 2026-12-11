@@ -1,0 +1,2 @@
+User: I'm trying to decide whether to learn Rust or Go as my second language. I mostly write data pipelines and the occasional CLI tool. What would you recommend and why?
+Assistant:

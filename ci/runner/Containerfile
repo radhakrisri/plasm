@@ -1,0 +1,48 @@
+# syntax=docker/dockerfile:1
+# plasm-runner — self-hosted GitHub Actions runner image for the gfx1151
+# (Strix Halo) CI runner on strix-2.  One ephemeral container per job, run
+# rootless with:
+#   podman run --rm --device /dev/kfd --device /dev/dri --group-add keep-groups
+#   ... plasm-runner:<version> sh -c 'exec ./run.sh --jitconfig "$PLASM_JITCONFIG"'
+#
+# The runner itself is pinned by RUNNER_VERSION + RUNNER_SHA256 below; bump both
+# together (recompute the sha256 of the matching tarball) to update it.
+FROM docker.io/ubuntu:26.04
+
+ARG RUNNER_VERSION=2.339.0
+# sha256 of actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz
+ARG RUNNER_SHA256=f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599
+ARG RUNNER_USER=runner
+
+# Build toolchain the plasm kernels need, plus the runtime deps of the
+# .NET-based GitHub runner.  libicu-dev pulls in the exact ICU runtime the
+# runner requires; curl brings in the OpenSSL libs .NET uses for HTTPS.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        nasm \
+        python3 \
+        make \
+        gcc \
+        binutils \
+        git \
+        curl \
+        ca-certificates \
+        jq \
+        libicu-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Run as a non-root user inside the container.
+RUN useradd --create-home --shell /bin/bash "${RUNNER_USER}"
+
+USER ${RUNNER_USER}
+WORKDIR /home/${RUNNER_USER}
+
+# Install the pinned GitHub Actions runner, verifying its checksum before use.
+RUN curl -fsSL -o /tmp/actions-runner.tar.gz \
+        "https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz" \
+    && echo "${RUNNER_SHA256}  /tmp/actions-runner.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/actions-runner.tar.gz -C /home/${RUNNER_USER} \
+    && rm -f /tmp/actions-runner.tar.gz
+
+# Default command; run-one.sh overrides it with `./run.sh --jitconfig ...`.
+CMD ["./run.sh"]

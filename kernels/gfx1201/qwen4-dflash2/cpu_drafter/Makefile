@@ -1,5 +1,6 @@
 CC      := gcc
-CFLAGS  := -O3 -march=native -std=gnu11 -Wall -Wextra -Wno-unused-function -pthread
+MARCH   ?= native
+CFLAGS  := -O3 -march=$(MARCH) -std=gnu11 -Wall -Wextra -Wno-unused-function -pthread
 LDFLAGS := -pthread -lm
 NASM    := nasm
 
