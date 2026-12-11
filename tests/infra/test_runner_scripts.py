@@ -101,9 +101,8 @@ exit 0
 """
 
 SYSTEMCTL_STUB = r"""#!/bin/sh
-# Stub systemctl: records argv, always succeeds.
+# Stub systemctl: appends argv (one arg per line) across calls, always succeeds.
 out="${STUB_OUT:?STUB_OUT not set}"
-: > "$out/systemctl.argv"
 for a in "$@"; do printf '%s\n' "$a" >> "$out/systemctl.argv"; done
 exit 0
 """
