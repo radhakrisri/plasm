@@ -1,0 +1,51 @@
+# kernels/gfx1151/qwen4 - native gfx1151 (Strix Halo) Qwen4 kernel family.
+#
+# Builds:
+#   build/k_run          generic container runner for the parity/bench harness
+#   build/k_<name>.bin   hand-assembled RDNA 3.5 kernels (desc prefix + code)
+#
+# Kernel binaries are verified with toolchain/rdna.py (--arch gfx1151) in
+# `make verify`.  The runner links against ../kfd.o (the F2 KFD layer).
+#
+# GPU runs go through the Python harness (parity tests) and must be wrapped
+# in `flock /srv/plasm/gpu.lock` on shared Strix hosts.
+
+BUILD := build
+REPO  := ../../..
+TOOLCHAIN := $(REPO)/toolchain
+KERN_SRC := $(wildcard kernels/*.asm)
+KERN_BIN := $(patsubst kernels/%.asm,$(BUILD)/%.bin,$(KERN_SRC))
+
+.PHONY: all verify kernels clean
+
+all: $(BUILD)/k_run
+
+kernels: $(KERN_BIN)
+
+$(BUILD):
+	mkdir -p $@
+
+$(BUILD)/k_run: k_run.asm ../build/kfd.o | $(BUILD)
+	nasm -Wall -Werror -w-reloc-rel -w-reloc-abs -f elf64 $< -o $(BUILD)/k_run.o
+	ld -static -nostdlib -z noexecstack -o $@ $(BUILD)/k_run.o ../build/kfd.o
+
+../build/kfd.o: ../kfd.asm ../kfd_consts.inc
+	$(MAKE) -C .. build/kfd.o
+
+# Kernel blobs: desc+code, assembled flat (the RDNA_KERNEL_DESC prefix lives
+# inside each kernel .asm via the toolchain include).
+$(BUILD)/%.bin: kernels/%.asm $(TOOLCHAIN)/rdna35_gfx11.inc $(TOOLCHAIN)/rdna4_gfx12.inc | $(BUILD)
+	nasm -Wall -Werror -I kernels -I ../.. -f bin $< -o $@
+
+# Static checks that need no GPU.
+verify: $(BUILD)/k_run $(KERN_BIN)
+	@if [ -n "$(KERN_BIN)" ]; then \
+		python3 $(TOOLCHAIN)/rdna.py --arch gfx1151 --skip-desc 256 $(KERN_BIN); \
+	else \
+		echo "no kernel blobs yet"; \
+	fi
+	! readelf -lW $(BUILD)/k_run | grep -q INTERP
+	readelf -lW $(BUILD)/k_run | grep GNU_STACK
+
+clean:
+	rm -rf $(BUILD)
