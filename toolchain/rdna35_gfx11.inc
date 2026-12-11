@@ -182,3 +182,48 @@
 %macro R11_GLOBAL_STORE_B128 3 ; vaddr = pair base; vdata = 4-reg base
     _R11_GSTORE %1, %2, %3, 0x76
 %endmacro
+
+; ============================================================================
+; Scalar memory (SMEM) - classic SMECMD scalar loads (isa-delta 4.5)
+;
+; gfx1151 SMEM uses the classic (gfx6-11) SMECMD encoding, NOT the gfx12
+; SMEM encoding (the gfx12 bytes decode as `s_load_b32 ... glc` garbage on
+; gfx11). Two dwords:
+;   dw0 = 0xF4000000 | (sdst << 6) | ((sbase >> 1) & 0x3F) | (width << 16)
+;   dw1 = (S_NULL << 25) | (offset & 0x1FFFFF)
+; sdst is the destination base register (single for b32, pair/group base
+; for the wide loads); sbase is the EVEN source-pair base (the field holds
+; sbase>>1). width sel: b32=0x00, b64=0x04, b128=0x08, b256=0x0C. There is
+; no b96 on gfx1151 (design 6.5) - split it into a b64 + b32 load.
+;
+; The offset is a 21-bit SIGNED value in bits[20:0]: -0x100000..0xFFFFF.
+; IMPORTANT (why b32 is NOT a gfx12 copy-promote): the gfx12 R4_S_LOAD_B32
+; masks the offset 24-bit, so a negative offset sign-extends across bits
+; [23:0] (gfx12 -16 -> dw1 0xF8FFFFF0), whereas gfx1151 keeps a 21-bit
+; field with bits[23:21]=0 (gfx1151 -16 -> dw1 0xF81FFFF0). Positive
+; offsets below 2^21 encode identically on both; negative offsets do not.
+; llvm-mc is golden, so every gfx1151 SMEM macro uses the 21-bit mask.
+;
+; Call signature matches the gfx12 R4_S_LOAD_* macros (sdst, sbase, offset)
+; so ported kernels keep their argument order.
+; ============================================================================
+
+%macro R11_S_LOAD_B32 3        ; sdst, sbase (even), ioffset (21-bit signed)
+    dd (0xF4000000 | (((%1) & 0x7F) << 6) | (((%2) >> 1) & 0x3F))
+    dd ((S_NULL << 25) | ((%3) & 0x001FFFFF))
+%endmacro
+
+%macro R11_S_LOAD_B64 3        ; sdst = pair base; sbase (even); ioffset
+    dd (0xF4040000 | (((%1) & 0x7F) << 6) | (((%2) >> 1) & 0x3F))
+    dd ((S_NULL << 25) | ((%3) & 0x001FFFFF))
+%endmacro
+
+%macro R11_S_LOAD_B128 3       ; sdst = 4-reg group base; sbase; ioffset
+    dd (0xF4080000 | (((%1) & 0x7F) << 6) | (((%2) >> 1) & 0x3F))
+    dd ((S_NULL << 25) | ((%3) & 0x001FFFFF))
+%endmacro
+
+%macro R11_S_LOAD_B256 3       ; sdst = 8-reg group base; sbase; ioffset
+    dd (0xF40C0000 | (((%1) & 0x7F) << 6) | (((%2) >> 1) & 0x3F))
+    dd ((S_NULL << 25) | ((%3) & 0x001FFFFF))
+%endmacro

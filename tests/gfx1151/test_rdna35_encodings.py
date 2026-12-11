@@ -203,6 +203,53 @@ class TestRdna35Gfx11Encodings(unittest.TestCase):
             with self.subTest(case=nasm_call):
                 self.check(nasm_call, llvm_src)
 
+    # --- SMEM scalar loads (classic SMECMD, isa-delta 4.5) ------------------
+    # gfx1151 SMEM: dw0 = 0xF4000000 | (sdst<<6) | (sbase>>1) | (width<<16),
+    # width sel b32=0x00 b64=0x04 b128=0x08 b256=0x0C; dw1 = (S_NULL<<25) |
+    # (offset & 0x1FFFFF) with a 21-bit SIGNED offset [-0x100000, 0xFFFFF].
+    # NOTE: the gfx12 R4_S_LOAD_B32 masks the offset 24-bit, so for NEGATIVE
+    # offsets gfx12 sign-extends (e.g. -16 -> 0xF8FFFFF0) while gfx1151 keeps
+    # a 21-bit field (-16 -> 0xF81FFFF0). b32 is therefore NOT safely
+    # copy-promotable from gfx12; the negative-offset cases below pin the
+    # gfx1151 behaviour (llvm-mc is golden).
+    def test_s_load_b32(self):
+        cases = (
+            (1, 0, 0x10),
+            (1, 0, -0x10),
+            (1, 0, 0xFFFFF),
+            (1, 0, -0x100000),
+            (7, 104, 0x40),
+            (0, 0, 0),
+        )
+        for sdst, sbase, off in cases:
+            with self.subTest(sdst=sdst, sbase=sbase, off=off):
+                self.check(
+                    f"R11_S_LOAD_B32 {sdst}, {sbase}, {off}",
+                    f"s_load_b32 s{sdst}, s[{sbase}:{sbase + 1}], {off}",
+                )
+
+    # --- SMEM wide loads: b64/b128/b256 (new gfx1151 width encoding) -------
+    # sdst is the destination base (pair/group); sbase is the even source
+    # pair base. Offset is 21-bit signed (same field as b32).
+    def test_s_load_wide(self):
+        cases = (
+            ("R11_S_LOAD_B64 8, 104, 0x40",
+             "s_load_b64 s[8:9], s[104:105], 0x40"),
+            ("R11_S_LOAD_B64 8, 104, -0x10",
+             "s_load_b64 s[8:9], s[104:105], -0x10"),
+            ("R11_S_LOAD_B128 8, 104, 0x40",
+             "s_load_b128 s[8:11], s[104:105], 0x40"),
+            ("R11_S_LOAD_B128 0, 2, 0x10",
+             "s_load_b128 s[0:3], s[2:3], 0x10"),
+            ("R11_S_LOAD_B256 8, 104, 0x40",
+             "s_load_b256 s[8:15], s[104:105], 0x40"),
+            ("R11_S_LOAD_B256 0, 2, -0x10",
+             "s_load_b256 s[0:7], s[2:3], -0x10"),
+        )
+        for nasm_call, llvm_src in cases:
+            with self.subTest(case=nasm_call):
+                self.check(nasm_call, llvm_src)
+
 
 if __name__ == "__main__":
     unittest.main()
