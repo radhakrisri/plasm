@@ -180,3 +180,41 @@ class MergeSplitShardsTest(unittest.TestCase):
         m = gguf_info.merge_ggufs(gguf_info.parse_gguf(a), gguf_info.parse_gguf(b))
         self.assertEqual(len(m.tensors), 1)
         self.assertEqual(m.tensors[0].gtype, 1)  # shard 1 (first) wins
+
+
+class PleLookupTest(unittest.TestCase):
+    """per_layer_token_embd is a PLE lookup table, not a GEMV matrix."""
+
+    def _model(self):
+        tensors = [
+            tensor_info("token_embd.weight", 13, [2048, 248320]),
+            tensor_info("per_layer_token_embd.weight", 20, [128, 160003584]),
+            tensor_info("output.weight", 8, [2048, 248320]),
+            tensor_info("blk.0.attn_q.weight", 8, [2048, 2048]),
+        ]
+        return build_gguf_file(
+            [kv_str("general.architecture", "qwen4exp"),
+             kv_u32("qwen4exp.block_count", 1)], tensors)
+
+    def test_hidden_dim_from_token_embd(self):
+        import importlib.util
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[2]
+        spec = importlib.util.spec_from_file_location(
+            "rl1", root / "scripts" / "bench" / "roofline.py")
+        rl = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rl)
+        info = rl.analyze(gguf_info.parse_gguf(self._model()))
+        self.assertEqual(info.embedding_bytes, 2048 * 176 // 256)
+
+    def test_ple_table_excluded_from_active(self):
+        import importlib.util
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[2]
+        spec = importlib.util.spec_from_file_location(
+            "rl2", root / "scripts" / "bench" / "roofline.py")
+        rl = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rl)
+        info = rl.analyze(gguf_info.parse_gguf(self._model()))
+        # 11.5 GB of PLE must not land in any active bucket
+        self.assertLess(info.active_bytes_per_token, 1 << 30)

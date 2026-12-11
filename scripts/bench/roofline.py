@@ -54,6 +54,9 @@ class ModelInfo:
 
 
 def _family(name: str) -> str:
+    if "per_layer_token_embd" in name:
+        # PLE lookup table: indexed per token/layer, never a full GEMV.
+        return "ple"
     if "token_embd" in name:
         return "embedding"
     if name.startswith("output") or "output.weight" == name.split(".", 1)[-1]:
@@ -69,8 +72,10 @@ def _family(name: str) -> str:
 
 def _hidden_dim(g: gguf_info.GGUF) -> int:
     for t in g.tensors:
-        if "token_embd" in t.name and len(t.dims) == 2:
-            return t.dims[1]
+        if "token_embd" in t.name and "per_layer" not in t.name \
+                and len(t.dims) == 2:
+            # [n_embd, n_vocab] or [n_vocab, n_embd]; hidden is the small one
+            return min(t.dims)
     for key in ("embedding_length", "general.embedding_length"):
         if key in g.metadata:
             return int(g.metadata[key])
@@ -115,6 +120,8 @@ def analyze(g: gguf_info.GGUF) -> ModelInfo:
             n_layers = max(n_layers, int(m.group(1)) + 1)
         nb = gguf_info.tensor_nbytes(t.gtype, t.dims)
         fam = _family(t.name)
+        if fam == "ple":
+            continue  # PLE lookup table: indexed per token, never streamed
         if fam == "embedding":
             emb = t
         elif fam == "output":
