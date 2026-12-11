@@ -1140,6 +1140,16 @@ kfd_sync:
     call kfd_print_hex64
     mov rdi,r12
     call kfd_print_hex64
+    ; Debug2: ring[0] (init hdr), ring[32] (dispatch hdr), wptr BO readback
+    mov rax,[va_ring]
+    mov rdi,[rax]
+    call kfd_print_hex64
+    mov rax,[va_ring]
+    mov rdi,[rax+128]
+    call kfd_print_hex64
+    mov rax,[va_ptrs]
+    mov rdi,[rax]
+    call kfd_print_hex64
     mov rax,-1
     jmp .ret
 .done:
