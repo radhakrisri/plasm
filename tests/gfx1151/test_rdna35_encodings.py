@@ -250,25 +250,51 @@ class TestRdna35Gfx11Encodings(unittest.TestCase):
             with self.subTest(case=nasm_call):
                 self.check(nasm_call, llvm_src)
 
-    # --- v_dot4_i32_i8 (design 6.3: gfx11 neg-bit re-derivation) -----------
-    # gfx12's R4_V_DOT4_I32_I8 encodes iu8 + neg_lo via the 0x78000000 dw1
-    # bits (isa-delta 4.7); gfx1151 instead has a NATIVE signed
-    # v_dot4_i32_i8. This re-derives the macro on the llvm-mc-native gfx11
-    # encoding so kernels calling R4_V_DOT4_I32_I8 get correct signed-i8
-    # semantics on gfx1151. dw1 field map: src0=bits[7:0], src1=bits[16:9],
-    # src2=bits[25:18]; base 0x7C020100 carries constant 1-bits at 8 and 17.
     def test_v_dot4_i32_i8(self):
+        """Golden bytes PINNED, not compared against llvm-mc (signedness was
+        settled on gfx1151 hardware).
+
+        design 6.3 / isa-delta 4.7: gfx12's R4_V_DOT4_I32_I8 encodes iu8 +
+        neg_lo via the 0x78000000 dw1 bits; gfx1151 instead has a NATIVE
+        signed v_dot4_i32_i8, so the macro is re-derived on the gfx11-native
+        encoding. dw1 field map: src0=bits[7:0], src1=bits[16:9],
+        src2=bits[25:18]; base 0x7C020100 carries constant 1-bits at 8/17.
+
+        dw1 bits [30:29] are the i8-vs-iu8 SIGNEDNESS selector:
+          * 0x7c -> v_dot4_i32_i8  (both sources signed int8)   <- this macro
+          * 0x1c -> v_dot4_i32_iu8 (src1 unsigned)
+        the same 0x60000000 delta as gfx12's 0x78 (i8) / 0x18 (iu8).
+
+        Two llvm-mc versions disagree on gfx1151 ``v_dot4_i32_i8``:
+          * ROCm LLVM 24 (strix-1, golden):  ...0207127C  (i8, signed)
+          * Ubuntu LLVM 21 (CI distro pkg):  ...0207121C  (the iu8 bytes!)
+        LLVM 21 has a gfx1151 gap and emits the iu8 encoding for i8, so a
+        test that trusts "whatever llvm-mc is on PATH" would be wrong on CI.
+
+        Settled on HARDWARE (strix-1, kernels/gfx1151 KFD smoke harness, under
+        flock): v2=0x80FF7F01 (i8 bytes 1,127,-1,-128), v3=0xFE02FF03
+        (3,-1,2,-2), v4=0; ``v_dot4_i32_i8 v5,v2,v3,v4``; the smoke pattern is
+        written only if v5==130 (the signed dot product 1*3+127*-1+-1*2+
+        -128*-2): encoding ...0207127C (this macro / ROCm LLVM 24) gives
+        SMOKE PASS 256/256, encoding ...0207121C (Ubuntu LLVM 21) MISMATCHES
+        every lane. => 0x7c is the hardware-correct signed-i8 encoding. The
+        pinned bytes below were verified against ROCm LLVM 24 on strix-1.
+        """
         cases = (
-            ("R4_V_DOT4_I32_I8 1, 2, 3, 4", "v_dot4_i32_i8 v1, v2, v3, v4"),
-            ("R4_V_DOT4_I32_I8 0, 0, 0, 0", "v_dot4_i32_i8 v0, v0, v0, v0"),
-            ("R4_V_DOT4_I32_I8 10, 100, 200, 250",
-             "v_dot4_i32_i8 v10, v100, v200, v250"),
-            ("R4_V_DOT4_I32_I8 255, 254, 253, 252",
-             "v_dot4_i32_i8 v255, v254, v253, v252"),
+            ("R4_V_DOT4_I32_I8 1, 2, 3, 4",         "014016CC0207127C"),
+            ("R4_V_DOT4_I32_I8 0, 0, 0, 0",         "004016CC0001027C"),
+            ("R4_V_DOT4_I32_I8 10, 100, 200, 250",  "0A4016CC6491EB7F"),
+            ("R4_V_DOT4_I32_I8 255, 254, 253, 252", "FF4016CCFEFBF37F"),
         )
-        for nasm_call, llvm_src in cases:
+        for nasm_call, golden_hex in cases:
             with self.subTest(case=nasm_call):
-                self.check(nasm_call, llvm_src)
+                self.assertEqual(
+                    nasm_assemble("    " + nasm_call + "\n").hex().upper(),
+                    golden_hex,
+                    msg=f"macro {nasm_call!r} != hardware-pinned golden bytes "
+                        f"(0x7c signed-i8, verified on gfx1151 hardware; see "
+                        f"docstring for the ROCm-LLVM-24 vs Ubuntu-LLVM-21 delta)",
+                )
 
     # --- v_min_f32 / v_max_f32 (classic, design 6.2) -----------------------
     # gfx1151 has NO v_min_num_f32/v_max_num_f32 (llvm-mc rejects them); it
