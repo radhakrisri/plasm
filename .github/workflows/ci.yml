@@ -26,6 +26,9 @@ jobs:
     container: ubuntu:26.04
     env:
       LLVM_OBJDUMP: /usr/bin/llvm-objdump
+      # Hosted runner CPUs vary; build for the target CPU (Zen 5, as on the
+      # strix hosts) instead of -march=native. CI only builds, never runs, it.
+      MARCH: znver5
     steps:
       # The bare ubuntu:26.04 image has no git. Without it actions/checkout
       # falls back to a REST tarball (no .git), and tests that call git fail.
