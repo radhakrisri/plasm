@@ -178,6 +178,7 @@ class RunnerScriptTestBase(unittest.TestCase):
         #   rocm/lib  -> rocm/core-10.1/lib         (real dir)
         self.rocm = os.path.join(self.root, "opt", "rocm")
         core = os.path.join(self.rocm, "core-10.1")
+        self.rocm_core = core
         self.rocm_real_llvm = os.path.join(core, "lib", "llvm")
         self.rocm_real_bin = os.path.join(core, "bin")
         self.rocm_real_lib = os.path.join(core, "lib")
@@ -320,10 +321,10 @@ class TestRunOneScript(RunnerScriptTestBase):
         self.assertIn("keep-groups", argv)
 
         specs = volume_specs(argv)
-        # Read-only mounts of the RESOLVED real ROCm subdirs (llvm, bin, lib)...
-        self.assertIn(f"{self.rocm_real_llvm}:{self.rocm}/llvm:ro", specs)
-        self.assertIn(f"{self.rocm_real_bin}:{self.rocm}/bin:ro", specs)
-        self.assertIn(f"{self.rocm_real_lib}:{self.rocm}/lib:ro", specs)
+        # Read-only mount of the RESOLVED real ROCm core tree at the ROCm path
+        # (so the tree's internal llvm -> lib/llvm symlink and the tools'
+        # relative RPATHs resolve)...
+        self.assertIn(f"{self.rocm_core}:{self.rocm}:ro", specs)
         # ...the model weights (ro)...
         self.assertIn(f"{self.models}:{self.models}:ro", specs)
         # ...and the GPU lock file, mounted at the same path it has on the host.
@@ -351,18 +352,20 @@ class TestRunOneScript(RunnerScriptTestBase):
             src = spec.split(":")[0]
             self.assertNotIn("/etc/alternatives", src, f"alternatives source mounted: {spec}")
 
-    def test_rocm_mounts_use_resolved_real_paths(self):
-        # The llvm mount source must be the dereferenced real directory
-        # (core-10.1/lib/llvm), not the symlink path (rocm/llvm).
+    def test_rocm_mount_uses_resolved_real_path(self):
+        # The ROCm mount source must be the dereferenced real core tree
+        # (rocm/core-10.1), not a symlink path (rocm itself or rocm/llvm).
         self.run_script("run-one.sh")
         argv = self.podman_argv()
         specs = volume_specs(argv)
-        llvm_specs = [s for s in specs if s.endswith(f":{self.rocm}/llvm:ro")]
-        self.assertEqual(len(llvm_specs), 1, specs)
-        src = llvm_specs[0].split(":")[0]
-        self.assertEqual(src, self.rocm_real_llvm)
+        rocm_specs = [s for s in specs if s.endswith(f":{self.rocm}:ro")]
+        self.assertEqual(len(rocm_specs), 1, specs)
+        src = rocm_specs[0].split(":")[0]
+        self.assertEqual(src, self.rocm_core)
+        self.assertNotEqual(src, self.rocm)
         self.assertNotEqual(src, os.path.join(self.rocm, "llvm"))
         self.assertTrue(os.path.realpath(src) == src, "mount source is not fully resolved")
+        self.assertTrue(os.path.isdir(src), "mount source is not a directory")
 
     def test_no_home_directory_mounts(self):
         self.run_script("run-one.sh")
