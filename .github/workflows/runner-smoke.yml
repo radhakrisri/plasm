@@ -1,0 +1,44 @@
+name: runner-smoke
+
+# Smoke-tests the self-hosted gfx1151 runner: it must see the GPU device and
+# topology, be able to take the shared GPU lock, run the ROCm toolchain, and
+# see the read-only model weights.  Runs on any PR that touches the runner
+# plumbing, and can be triggered manually.
+on:
+  pull_request:
+    paths:
+      - 'ci/runner/**'
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    name: gfx1151 runner smoke test
+    runs-on: [self-hosted, gfx1151]
+    steps:
+      - name: GPU device node
+        run: ls -l /dev/kfd
+
+      - name: GPU topology (gfx_target_version)
+        run: |
+          found=0
+          for props in /sys/class/kfd/kfd/topology/nodes/*/properties; do
+            [ -e "$props" ] || continue
+            if grep -q '^gfx_target_version' "$props"; then
+              echo "== $props"
+              grep '^gfx_target_version' "$props"
+              found=1
+            fi
+          done
+          if [ "$found" -ne 1 ]; then
+            echo "no gfx_target_version found under /sys/class/kfd/kfd/topology/nodes" >&2
+            exit 1
+          fi
+
+      - name: GPU lock is usable
+        run: flock /srv/plasm/gpu.lock true
+
+      - name: ROCm llvm-objdump
+        run: /opt/rocm/llvm/bin/llvm-objdump --version
+
+      - name: Model weights visible
+        run: ls /srv/plasm/models/qwen4-35b-a3b

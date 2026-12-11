@@ -1,0 +1,26 @@
+[Unit]
+Description=plasm gfx1151 self-hosted GitHub Actions runner (one ephemeral Podman container per job)
+After=network-online.target
+Wants=network-online.target
+# The runner is long-running and is restarted between jobs; make sure
+# systemd's start-rate limiter never gives up on it.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+# Installed by ci/runner/install.sh next to register.sh under ~/.config/plasm-runner.
+ExecStart=%h/.config/plasm-runner/run-one.sh
+Restart=always
+RestartSec=10
+# Registration backoff lives inside run-one.sh: retry forever (0), 5s base,
+# 300s cap.  RestartSec above handles the gap between jobs / after a crash.
+Environment=PLASM_RUNNER_REGISTER_ATTEMPTS=0
+Environment=PLASM_RUNNER_BACKOFF_BASE=5
+Environment=PLASM_RUNNER_BACKOFF_MAX=300
+# Secrets stay in files: register.sh reads the PAT from its 0600 file and only
+# the short-lived JIT config is handed to the container (via a 0600 --env-file).
+# Nothing sensitive belongs in this unit.
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

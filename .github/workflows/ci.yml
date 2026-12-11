@@ -51,7 +51,7 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
           apt-get install -y --no-install-recommends \
-            nasm make gcc libc6-dev binutils python3 python3-yaml llvm
+            nasm make gcc libc6-dev binutils python3 python3-yaml llvm jq
           nasm -v
           "$LLVM_OBJDUMP" --version
 
@@ -86,9 +86,12 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: GPU sanity (gfx1151 visible)
+        # Read KFD topology directly: the runner container has no rocminfo on
+        # PATH, and this needs no ROCm userspace at all.
         run: |
           set -euo pipefail
-          rocminfo | grep gfx1151
+          ls -l /dev/kfd
+          grep -h '^gfx_target_version 110501$' /sys/class/kfd/kfd/topology/nodes/*/properties
 
       - name: gfx1201 kernels verify under GPU lock
         run: |
