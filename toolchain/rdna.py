@@ -3,14 +3,29 @@
 
 Wraps raw assembled gfx1201 code bytes (or extracts a symbol from an ELF .o)
 into a minimal ELF64 AMDGPU object and verifies every instruction decodes
-cleanly with `/opt/rocm/llvm/bin/llvm-objdump -d --mcpu=gfx1201`.
+cleanly with llvm-objdump `-d --mcpu=gfx1201`.
+
+The objdump binary is resolved in this order:
+1. `--objdump` on the command line,
+2. the `LLVM_OBJDUMP` environment variable (lets CI use distro LLVM),
+3. the ROCm default `/opt/rocm/llvm/bin/llvm-objdump`.
 """
 import argparse
+import os
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+
+DEFAULT_OBJDUMP = "/opt/rocm/llvm/bin/llvm-objdump"
+
+
+def resolve_objdump(cli_value):
+    """Pick the objdump binary: CLI flag > $LLVM_OBJDUMP > ROCm default."""
+    if cli_value:
+        return cli_value
+    return os.environ.get("LLVM_OBJDUMP") or DEFAULT_OBJDUMP
 
 
 def wrap_amdgpu_elf(code: bytes, sym_name: str = "kernel") -> bytes:
@@ -76,10 +91,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("bin_file", type=Path)
     ap.add_argument("--arch", default="gfx1201")
-    ap.add_argument("--objdump", default="/opt/rocm/llvm/bin/llvm-objdump")
+    ap.add_argument("--objdump", default=None,
+                    help="llvm-objdump path (default: $LLVM_OBJDUMP or " + DEFAULT_OBJDUMP + ")")
     ap.add_argument("--skip-desc", type=int, default=64, help="bytes of HSA kernel descriptor to skip")
     args = ap.parse_args()
-    sys.exit(verify_bin(args.bin_file, args.objdump, args.arch, args.skip_desc))
+    sys.exit(verify_bin(args.bin_file, resolve_objdump(args.objdump), args.arch, args.skip_desc))
 
 
 if __name__ == "__main__":
