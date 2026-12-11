@@ -32,6 +32,11 @@ step "unittest" python3 -m unittest discover tests
 # 2. gfx1201 kernel smoke + KFD binary.
 step "kernels/gfx1201 verify" make -C kernels/gfx1201 verify
 
+# 2b. gfx1151 production KFD layer: offline kernel verify. The sizing rules are
+#     covered by step 1 (tests/kfd/*); the /dev/kfd smoke needs a GPU host, so
+#     CI runs it in the gpu job.
+step "kernels/gfx1151 verify" make -C kernels/gfx1151 verify
+
 # 3. qwen4 kernels + KFD binary.
 step "qwen4 verify" make -C kernels/gfx1201/qwen4 -j verify
 

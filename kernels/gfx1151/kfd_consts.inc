@@ -1,8 +1,17 @@
 ; ============================================================================
-; kernels/gfx1151/proto/kfd_consts.inc - Linux 7.0 AMDKFD ioctl ABI & HSA AQL Layout
+; kernels/gfx1151/kfd_consts.inc - Linux 7.0 AMDKFD ioctl ABI & HSA AQL Layout
 ;
 ; Verified directly against /usr/include/linux/kfd_ioctl.h on shark-a.
+;
+; Queue *sizes* are NOT here: they are read from the KFD topology at run time
+; (see kfd_init / topo_parse_sizes in kfd.asm and the reference implementation
+; scripts/kfd/kfd_topology.py).  Hard-coding one chip's cwsr_size /
+; ctl_stack_size is what made the gfx1201 driver fail on gfx1151.
 ; ============================================================================
+
+; Preferred GPU: Strix Halo.  Overridable at run time with PLASM_KFD_GFX_TARGET
+; (and the node with PLASM_KFD_NODE), so a newer APU needs no rebuild.
+%define GFX_TARGET_GFX1151        110501
 
 ; --- Linux x86-64 syscall numbers ---
 %define SYS_read                0
@@ -73,14 +82,21 @@
 %define SH_COMPUTE_USER_DATA_0      0x0240
 
 ; --- GFX11 (RDNA 3.5 / gfx1151) PM4 Packet Headers & Flags ---
-; (header encodings verified draining on gfx1151; GCR values proven for the
-;  SYS acquire on strix-1 — the BAR variant is untested on gfx1151)
+; (header encodings verified draining on gfx1151)
 %define PM4_NOP_1DW                 0xFFFF1000
 %define PM4_EVENT_WRITE_CS_FLUSH    0xC0004600
 %define PM4_CS_PARTIAL_FLUSH_OFFLD  0x80000407
 %define PM4_ACQUIRE_MEM_HDR         0xC0065800
-%define PM4_GCR_BAR_GFX12           0x000101C0  ; SEQ_FORWARD|GLV_INV|GLK_INV|LOWER_WB
-%define PM4_GCR_SYS_GFX12           0x0001C1C1  ; +GL2_WB|GL2_INV|GLI_INV
+; ACQUIRE_MEM GCR_CNTL, transcribed from the kernel driver's gfx11 memsync:
+;   drivers/gpu/drm/amd/amdgpu/gfx_v11_0.c:gfx_v11_0_emit_mem_sync()
+;   GL2_INV(1<<14) | GL2_WB(1<<15) | GLM_INV(1<<5) | GLM_WB(1<<4) |
+;   GL1_INV(1<<9)  | GLV_INV(1<<8) | GLK_INV(1<<7) | GLI_INV(1<<0)
+; (field bit positions: drivers/gpu/drm/amd/amdgpu/nvd.h)
+;   = 0xC3B1.  The gfx1201 pair (PM4_GCR_BAR_GFX12 0x101C0 /
+;   PM4_GCR_SYS_GFX12 0x1C1C1) is RDNA4-specific and is *not* used here; the
+;   driver emits one GCR set on gfx11, so both acquire sites share this value
+;   and only the CS_PARTIAL_FLUSH in front of it differs between BAR and SYS.
+%define PM4_GCR_ACQ_GFX11           0x0000C3B1
 %define PM4_RELEASE_MEM_HDR         0xC0064900
 %define PM4_RELEASE_MEM_DW1         0x06600514  ; EOP_TS + GL2_WB|GL2_INV
 %define PM4_RELEASE_MEM_DW2         0x40000000  ; 64-bit immediate write to mem
