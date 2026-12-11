@@ -98,6 +98,33 @@ jobs:
           set -euo pipefail
           flock /srv/plasm/gpu.lock make -C kernels/gfx1201 verify
 
+      # ---- F2: production gfx1151 /dev/kfd layer (issue #8) ----
+      - name: gfx1151 topology parser reads the host
+        # No GPU needed: pure sysfs reads. Fails loudly if this host's KFD
+        # topology stops exposing the properties the sizing rules need.
+        run: |
+          set -euo pipefail
+          python3 scripts/kfd/kfd_topology.py
+          python3 scripts/kfd/kfd_topology.py --shell
+
+      - name: gfx1151 kernels verify under GPU lock
+        run: |
+          set -euo pipefail
+          flock /srv/plasm/gpu.lock make -C kernels/gfx1151 verify
+
+      - name: gfx1151 /dev/kfd smoke (single, multi, long) under GPU lock
+        # single = 1 dispatch; multi = 8 dispatches (second-dispatch gfx11
+        # acquire); long = 256 dispatches queued NOBAR so the every-64
+        # auto-kick is the only publisher. Every mode verifies every output
+        # dword of every dispatch.
+        run: |
+          set -euo pipefail
+          make -C kernels/gfx1151 all
+          for mode in single multi long; do
+            echo "== $mode"
+            flock /srv/plasm/gpu.lock ./kernels/gfx1151/build/kfd_smoke "$mode"
+          done
+
   checkpoint:
     name: checkpoint (post-merge)
     if: >
