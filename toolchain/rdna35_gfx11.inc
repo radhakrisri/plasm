@@ -184,6 +184,94 @@
 %endmacro
 
 ; ============================================================================
+; Global memory - classic MUBUF "saddr" form: addr = s[saddr:saddr+1] + voffset + off
+;
+; The off form above takes a full 64-bit VGPR-pair address.  Kernels whose
+; pointers come from the kernarg keep them in SGPR pairs and use the classic
+; saddr form instead - no S->V moves, one less VGPR pair per pointer.  This
+; is the form the hardware-verified kernels/gfx1151/k_smoke.asm uses
+; (`global_store_b32 v0, v1, s[0:1]` -> dw1 0x00000100, golden on strix-1).
+; (design.md 6.5 excludes gfx12's OPTIONAL-saddr-operand globals; the classic
+; saddr form is gfx11-native and llvm-mc-golden in the tests.)
+;
+; saddr is the RAW SGPR pair register number (s[4:5] -> 4; the hardware adds
+; 1 internally, there is no even-alignment requirement on the field).  voffset
+; is a single VGPR; off is the same 13-bit signed field as the off form.
+;
+; Encoding (dword 0 is little-endian in the file):
+;   dw0 = 0xDC000000 | (opbase << 16) | (off & 0x1FFF)
+;   dw1 = (vdst  << 24) | (saddr << 16) | voffset          (load)
+;   dw1 = (saddr << 16) | (vdata <<  8) | voffset          (store)
+; opbase values are the same as the off form.
+;
+; llvm-mc syntax (mirrored by the macros):
+;   global_load_bXX   vdst, voffset, s[saddr:saddr+1] [, offset:off]
+;   global_store_b32  voffset, vdata, s[saddr:saddr+1] [, offset:off]
+; (llvm-mc rejects global_store_b64 in the saddr form on gfx1151; use two
+; b32 stores or the off form if a 64-bit store is ever needed.)
+; ============================================================================
+
+; internal: shared load/store cores (saddr form)
+%macro _R11_GLOAD_SADDR 5       ; vdst, voffset, saddr, off, opbase
+    dd (0xDC000000 | ((%5) << 16) | ((%4) & 0x1FFF))
+    dd ((((%1) & 0xFF) << 24) | (((%3) & 0xFF) << 16) | ((%2) & 0xFF))
+%endmacro
+
+%macro _R11_GSTORE_SADDR 5      ; voffset, vdata, saddr, off, opbase
+    dd (0xDC000000 | ((%5) << 16) | ((%4) & 0x1FFF))
+    dd (((%3) & 0xFF) << 16) | (((%2) & 0xFF) << 8) | ((%1) & 0xFF)
+%endmacro
+
+; --- loads: (vdst, voffset, saddr) ------------------------------------------
+%macro R11_GLOBAL_LOAD_SADDR_U16 3
+    _R11_GLOAD_SADDR %1, %2, %3, 0, 0x4A
+%endmacro
+
+%macro R11_GLOBAL_LOAD_SADDR_B32 3
+    _R11_GLOAD_SADDR %1, %2, %3, 0, 0x52
+%endmacro
+
+%macro R11_GLOBAL_LOAD_SADDR_B64 3   ; vdst = pair base (v[5:6] -> 5)
+    _R11_GLOAD_SADDR %1, %2, %3, 0, 0x56
+%endmacro
+
+%macro R11_GLOBAL_LOAD_SADDR_B128 3  ; vdst = 4-register group base
+    _R11_GLOAD_SADDR %1, %2, %3, 0, 0x5E
+%endmacro
+
+; --- store: (voffset, vdata, saddr) - offset FIRST, data second -------------
+%macro R11_GLOBAL_STORE_SADDR_B32 3
+    _R11_GSTORE_SADDR %1, %2, %3, 0, 0x6A
+%endmacro
+
+; ============================================================================
+; 64-byte HSA kernel_descriptor_t (data, not ISA - layout is arch-neutral)
+;
+; R11_KERNEL_DESC entry_off, kernarg_sz, lds_bytes, vgprs, sgprs, rsrc2_extra
+; Same layout as gfx12's RDNA4_KERNEL_DESC.  RSRC1 note (LLVM AMDGPUUsage,
+; GFX6-GFX12): GRANULATED_WAVEFRONT_SGPR_COUNT (bits [9:6]) is reserved and
+; must be 0 on GFX10+ (SGPRs are fully allocated - 106 user SGPRs on gfx11,
+; which is why k_smoke works with 0); the field that matters is
+; GRANULATED_WORKITEM_VGPR_COUNT (bits [5:0]) = ceil(vgprs/8) - 1 for wave32.
+; The formula below produces exactly that for vgprs that are multiples of 8
+; ((vgprs-1)/8: 24 VGPRs -> 2).  RSRC2 = 0x4 | rsrc2_extra (0x80 is the bit
+; the hardware-verified k_smoke / gfx12 descriptors use).
+; ============================================================================
+%macro R11_KERNEL_DESC 6
+    dd (%3)                                 ; +0x00: group_segment_fixed_size (LDS)
+    dd 0                                    ; +0x04: private_segment_fixed_size
+    dd (%2)                                 ; +0x08: kernarg_size
+    dd 0                                    ; +0x0C: reserved
+    dq (%1)                                 ; +0x10: kernel_code_entry_byte_offset
+    times 20 db 0                           ; +0x18..+0x2B: reserved
+    dd 0x00000010                           ; +0x2C: compute_pgm_rsrc3
+    dd (0xE00F0000 | (((%4) - 1) / 8))      ; +0x30: compute_pgm_rsrc1
+    dd (0x00000004 | (%6))                  ; +0x34: compute_pgm_rsrc2
+    dw 0x0408                               ; +0x38: kernel_code_properties (kernarg+wave32)
+    times 6 db 0                            ; +0x3A..+0x3F: reserved
+%endmacro
+
+; ============================================================================
 ; Scalar memory (SMEM) - classic SMECMD scalar loads (isa-delta 4.5)
 ;
 ; gfx1151 SMEM uses the classic (gfx6-11) SMECMD encoding, NOT the gfx12
