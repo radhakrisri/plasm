@@ -1,0 +1,155 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [gfx1151-integration]
+  push:
+    branches: [gfx1151-integration]
+  workflow_dispatch:
+
+# Least privilege: read the repo; jobs that need more say so explicitly.
+permissions:
+  contents: read
+
+# Cancel superseded runs for PRs only; never cancel push runs.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  offline:
+    name: offline (hosted, no GPU)
+    # Same OS as the strix hosts: Ubuntu 26.04 ships nasm 3.01 (the Makefiles
+    # need its -w-reloc-rel/-w-reloc-abs flags) and llvm-21, which knows
+    # both gfx1201 and gfx1151. No apt.llvm.org needed.
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    env:
+      LLVM_OBJDUMP: /usr/bin/llvm-objdump
+      # Hosted runner CPUs vary; build for the target CPU (Zen 5, as on the
+      # strix hosts) instead of -march=native. CI only builds, never runs, it.
+      MARCH: znver5
+    steps:
+      # The bare ubuntu:26.04 image has no git. Without it actions/checkout
+      # falls back to a REST tarball (no .git), and tests that call git fail.
+      - name: Install git (before checkout)
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+
+      - uses: actions/checkout@v4
+
+      # The container runs as root on a runner-owned workspace.
+      - name: Mark workspace safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Install toolchain (nasm, llvm, python3-yaml)
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            nasm make gcc libc6-dev binutils python3 python3-yaml llvm
+          nasm -v
+          "$LLVM_OBJDUMP" --version
+
+      - name: llvm knows gfx1201 and gfx1151
+        run: |
+          set -euo pipefail
+          # Probe for real: assemble s_endpgm per target with llvm-mc,
+          # then disassemble it back with llvm-objdump.
+          for cpu in gfx1201 gfx1151; do
+            echo 's_endpgm' | llvm-mc -triple=amdgcn-amd-amdhsa \
+              -mcpu="$cpu" -filetype=obj -o /tmp/probe-$cpu.o
+            "$LLVM_OBJDUMP" -d --mcpu="$cpu" /tmp/probe-$cpu.o \
+              | grep -q 's_endpgm'
+            echo "OK: LLVM knows $cpu (assembled + disassembled s_endpgm)"
+          done
+
+      - name: Verify (unit tests + offline build/verify of all kernels)
+        run: scripts/verify.sh
+
+  gpu:
+    name: gpu (self-hosted gfx1151)
+    # Only when the repo variable GPU_CI is on, and only for pushes or
+    # same-repo PRs — fork PRs must never reach the LAN runner. The runner
+    # itself is set up in task F0.2; until then this job stays skipped.
+    if: >
+      vars.GPU_CI == 'true' &&
+      (github.event_name == 'push' ||
+       github.event.pull_request.head.repo.full_name == 'radhakrisri/plasm')
+    runs-on: [self-hosted, gfx1151]
+    needs: offline
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: GPU sanity (gfx1151 visible)
+        run: |
+          set -euo pipefail
+          rocminfo | grep gfx1151
+
+      - name: gfx1201 kernels verify under GPU lock
+        run: |
+          set -euo pipefail
+          flock /srv/plasm/gpu.lock make -C kernels/gfx1201 verify
+
+  checkpoint:
+    name: checkpoint (post-merge)
+    if: >
+      github.event_name == 'push' && vars.GPU_CI == 'true'
+    runs-on: [self-hosted, gfx1151]
+    needs: gpu
+    permissions:
+      actions: write   # artifact upload
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Write checkpoint.json
+        run: |
+          set -euo pipefail
+          mkdir -p checkpoint
+          cat > checkpoint/checkpoint.json <<EOF
+          {
+            "sha": "${GITHUB_SHA}",
+            "date": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "runner": "$(hostname)",
+            "ref": "${GITHUB_REF}",
+            "results": {
+              "status": "placeholder",
+              "note": "benchmarks plug in here (task F0.1 placeholder)"
+            }
+          }
+          EOF
+          cat checkpoint/checkpoint.json
+
+      - name: Upload checkpoint artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: checkpoint-${{ github.sha }}
+          path: checkpoint/checkpoint.json
+          if-no-files-found: error
+
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [offline, gpu, checkpoint]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Fail if any needed job failed or was cancelled
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | python3 -c '
+          import json, sys
+          needs = json.load(sys.stdin)
+          bad = [k for k, v in needs.items()
+                 if v["result"] in ("failure", "cancelled")]
+          for k, v in needs.items():
+              print(k + ": " + str(v["result"]))
+          if bad:
+              print("::error::ci-ok failed, jobs: " + ", ".join(bad))
+              sys.exit(1)
+          print("ci-ok: all needed jobs passed or skipped")
+          '
