@@ -1,0 +1,1 @@
+You are a senior Python engineer. Write a function that reads a CSV file with a header row and returns a dictionary mapping each column name to a list of its values, converting numeric columns to float. Handle missing values as None. Then explain the design choices in two or three sentences.

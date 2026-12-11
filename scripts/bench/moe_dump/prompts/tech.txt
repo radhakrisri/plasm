@@ -1,0 +1,1 @@
+Explain how a GPU memory hierarchy works: registers, shared memory (LDS), and global memory (HBM). Describe coalescing, why bank conflicts matter in shared memory, and how a memory-bound kernel differs from a compute-bound one. Use the roofline model to explain when optimizing arithmetic actually helps.
