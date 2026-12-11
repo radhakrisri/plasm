@@ -31,7 +31,24 @@ Enable the pre-push hook once per clone (hooks live in `hooks/`, tracked):
 git config core.hooksPath hooks
 ```
 
-Every `git push` then runs `scripts/verify.sh` first.
+Every `git push` then runs the pre-push gate first. On a toolchain-less
+workstation (no nasm / llvm-objdump) the full gate is impossible locally, so
+`hooks/pre-push` adapts to the machine (`scripts/prepush.sh decide`):
+
+| Situation | What the hook runs |
+|---|---|
+| `nasm` + `llvm-objdump`/`llvm-mc` available locally (strix host, CI-like box) | the full `scripts/verify.sh` |
+| `PLASM_PREPUSH_REMOTE=<host>` set (e.g. `strix-1`) | the full gate remotely: `scripts/strix/run.sh <host> -- scripts/verify.sh` (the remote opt-in wins even when the local toolchain is present) |
+| otherwise (this repo's default: the agents' workstation) | toolchain-free checks only: `python3 -m unittest discover tests` (toolchain tests skip themselves) + the workflow YAML syntax check, plus a note that the full gate runs in CI and via `scripts/strix/run.sh strix-1 -- scripts/verify.sh` |
+
+To opt into the remote full gate for one shell:
+
+```sh
+export PLASM_PREPUSH_REMOTE=strix-1   # or strix-2
+```
+
+The decision logic is unit-tested (`tests/infra/test_prepush.py`); inspect it
+anytime with `scripts/prepush.sh decide` (prints `full`, `remote`, or `lite`).
 
 ### 2. Pre-submit: `.github/workflows/ci.yml`
 
@@ -69,6 +86,31 @@ Cron `17 */4 * * *` + manual dispatch. It fetches `powderluv/plasm` `main`
 forward with `git merge --ff-only` and pushes **only `main`**. If upstream has
 diverged it fails loudly and never force-pushes; no other branch is ever
 touched. `main` is a mirror of upstream and is never edited by hand.
+
+After fast-forwarding, a follow-up step (`scripts/ci/sync_status.py`, unit-
+tested) checks whether `main` is now ahead of `gfx1151-integration` and opens
+or updates a **tracking issue** (label `upstream-sync`) when it is — an auto-
+opened sync PR would get no CI, because PRs opened with the default
+`GITHUB_TOKEN` do not trigger `pull_request` workflows. The sync PR itself is
+opened by a human following `docs/gfx1151/UPSTREAMING.md`.
+
+## Merge rules
+
+These apply to **every** PR into `gfx1151-integration`:
+
+1. **Update the branch from `gfx1151-integration`** (merge it in, don't
+   rebase a PR branch), then **wait for `ci-ok` — including the `gpu` job —
+   green on the new head** before merging. Repeat whenever the integration
+   branch moves before the merge. The coordinator re-checks this too.
+2. **Feature PRs are squash-merge only.** One feature = one squash commit on
+   `gfx1151-integration`.
+3. **Sync PRs `main` → `gfx1151-integration` use a regular merge commit** —
+   the only PR type allowed to. This preserves upstream ancestry so later
+   syncs stay clean. In a sync merge, conflicts in changes we also carry
+   resolve in favour of **upstream's version**. Full procedure and the
+   upstream-PR process (currently ON HOLD): `docs/gfx1151/UPSTREAMING.md`.
+4. **Upstream PR branches start from `main`**, never from the integration
+   branch, and are only opened when the repo owner allows it.
 
 ## Running the gate on a Strix Halo host
 
