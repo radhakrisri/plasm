@@ -1,0 +1,696 @@
+; ============================================================================
+; toolchain/rdna35_gfx11.inc - Pure NASM AMD RDNA 3.5 (gfx1151) ISA
+;
+; Hand-assembled gfx1151 (Strix Halo / RDNA 3.5) instruction encoders.
+; Every macro is golden-tested byte-for-byte against
+;   `llvm-mc --triple=amdgcn-amd-amdhsa --mcpu=gfx1151 -show-encoding`
+; in tests/gfx1151/test_rdna35_encodings.py, and end-to-end verified with
+; toolchain/rdna.py (`--arch gfx1151`, llvm-objdump decode of a wrapped
+; kernel image, zero invalid instructions).
+;
+; Scope: docs/gfx1151/design.md section 6 only - NOT a 1:1 port of
+; toolchain/rdna4_gfx12.inc. Macros whose gfx12 encoding is byte-identical
+; on gfx1151 are copy-promoted here under their original R4_* names (per
+; docs/gfx1151/isa-delta.md section 4.1) so ported kernels keep one name
+; set; genuinely new gfx11 encodings use the R11_* prefix.
+;
+; Out of scope by design (design.md section 6.5): FP8 WMMA/cvt, f16/bf16
+; WMMA, s_barrier_signal/wait, gfx12 split waitcnts, saddr-as-optional-
+; operand gfx12 globals, v_min/max_num, s_load_b96.
+;
+; --- s_waitcnt ordering rule (READ THIS) -----------------------------------
+; gfx12 split the wait counters into five instructions; gfx11 has the
+; classic single s_waitcnt with two counters:
+;   * vmcnt(n)    - VMEM (global/flat/DS-buffer) outstanding-request waits;
+;   * lgkmcnt(n)  - LDS (LGKM) waits. On gfx11 the K-cache and MC counters
+;                   that gfx12 splits out SHARE lgkmcnt; a kernel that used
+;                   R4_S_WAIT_KMCNT on gfx12 must fold that wait into the
+;                   lgkmcnt budget here.
+; The combined form `s_waitcnt vmcnt(a) lgkmcnt(b)` is ONE instruction that
+; waits on both counters at once - prefer it over two single-counter waits.
+; Note the encodings are NOT a linear composition (see the macro bodies):
+; the vmcnt-only form sets bits [9:8]=0b11, the combined/lgkm-only forms
+; leave them 0. The golden tests pin every legal operand range.
+;
+; --- Register operand encodings (GFX11 SOP sdst/sreg fields) ---------------
+; Plain SGPRs s0..s105 encode as 0..105 and VGPRs v0..v255 as 0..255 in
+; their instruction fields. Special registers (verified on strix-1 with
+; llvm-mc gfx1151 s_mov_b32 probes) are IDENTICAL to gfx12:
+;
+;   special        gfx11/gfx12
+;   vcc_lo         0x6A
+;   vcc_hi         0x6B
+;   ttmpN          0x6C+N   (ttmp0..ttmp15; ttmp9=0x75 is workgroup_id_x)
+;   null           0x7C
+;   m0             0x7D
+;   exec_lo        0x7E
+;   exec_hi        0x7F
+;
+; Note: the "off" global-memory form below encodes saddr = 0x7C (S_NULL).
+; ============================================================================
+
+%define S_VCC_LO        0x6A
+%define S_VCC_HI        0x6B
+%define S_TTMP0         0x6C            ; ttmpN = 0x6C + N  (N = 0..15)
+%define S_TTMP9         0x75            ; workgroup_id_x (as on gfx12)
+%define S_NULL          0x7C
+%define S_M0            0x7D
+%define S_EXEC_LO       0x7E
+%define S_EXEC_HI       0x7F
+
+; ============================================================================
+; SOP2/SOPP - identical on gfx1151, copy-promoted (isa-delta 4.1)
+; ============================================================================
+
+; s_endpgm - 0xBFB00000 (byte-identical to gfx12 R4_S_ENDPGM)
+%macro R4_S_ENDPGM 0
+    dd 0xBFB00000
+%endmacro
+
+; ============================================================================
+; Barriers
+; ============================================================================
+
+; s_barrier - classic single-instruction workgroup barrier (0xBFBD0000;
+; note isa-delta.md 4.3 quotes 0xBDBD0000 — a typo, llvm-mc is golden).
+; gfx12's R4_S_BARRIER (s_barrier_signal + s_barrier_wait pair) does NOT
+; exist on gfx11; do not substitute one for the other without re-validating
+; the kernel's synchronisation structure (isa-delta 4.3).
+%macro R11_S_BARRIER 0
+    dd 0xBFBD0000
+%endmacro
+
+; ============================================================================
+; s_waitcnt - single instruction, two counters (isa-delta 4.2)
+; ============================================================================
+
+; s_waitcnt vmcnt(n) - wait until <= n outstanding VMEM requests, n = 0..63.
+; Encoded as 0xBF890000 | (n << 10) | 0x3F7.  (bits [9:8]=0b11 mark the
+; vmcnt-only form; lgkmcnt defaults to 15 = no wait.)
+%macro R11_S_WAITCNT_VM 1
+    dd (0xBF890000 | (((%1) & 0x3F) << 10) | 0x3F7)
+%endmacro
+
+; s_waitcnt lgkmcnt(n) - wait until <= n outstanding LGKM (LDS/K/MC)
+; requests, n = 0..15.  Encoded as 0xBF89FC07 | (n << 4).
+; (vmcnt defaults to 63 = no wait.)
+%macro R11_S_WAITCNT_LGKM 1
+    dd (0xBF89FC07 | (((%1) & 0xF) << 4))
+%endmacro
+
+; s_waitcnt vmcnt(vm) lgkmcnt(lg) - ONE instruction waiting on both
+; counters, vm = 0..63, lg = 0..15.
+; Encoded as 0xBF890000 | (vm << 10) | (lg << 4) | 0x07.
+%macro R11_S_WAITCNT_VMLGKM 2
+    dd (0xBF890000 | (((%1) & 0x3F) << 10) | (((%2) & 0xF) << 4) | 0x07)
+%endmacro
+
+; ============================================================================
+; Global memory - 64-bit V_MUBUF, "off" form (isa-delta 4.4, design 6.2)
+;
+; Per design 6, the gfx1151 global macros take NO saddr operand: the address
+; is a full 64-bit VGPR pair v[addr:addr+1] and the resource field is
+; S_NULL (0x7C). This is the form clang emits for flat-pointer access on
+; gfx1151 (ground truth: clang -mcpu=gfx1151 for `p[i] = v` emits
+; `global_store_b32 v[addr:addr+1], vdata, off`). The gfx12
+; saddr/resource-descriptor form is OUT OF SCOPE (design 6.5), so macro
+; arity drops from gfx12's 4 to 3 and call sites must be updated - that is
+; intended.
+;
+; llvm-mc syntax (mirrored by the macros):
+;   global_load_bXX   vdst, v[addr:addr+1], off [, offset:off]
+;   global_store_bXX  v[addr:addr+1], vdata, off [, offset:off]
+; Store takes the ADDRESS first, the DATA second (matches clang and the
+; gfx12 R4_GLOBAL_STORE_B32 call sites). off is a 13-bit signed value:
+; -4096..4095. Pair-register operands are given by their base register
+; (v[5:6] -> 5).
+;
+; Encoding (dword 0 is little-endian in the file):
+;   dw0 = 0xDC000000 | (opbase << 16) | (off & 0x1FFF)
+;   dw1 = (vdst  << 24) | (S_NULL << 16) | vaddr      (load)
+;   dw1 = (S_NULL << 16) | (vdata <<  8) | vaddr      (store)
+; opbase: load u8=0x42 i8=0x46 u16=0x4A b32=0x52 b64=0x56 b128=0x5E;
+;         store b32=0x6A b64=0x6E b128=0x76.
+; ============================================================================
+
+; internal: shared load/store cores (off form: resource field = S_NULL)
+%macro _R11_GLOAD 4            ; vdst, vaddr (pair base), off, opbase
+    dd (0xDC000000 | ((%4) << 16) | ((%3) & 0x1FFF))
+    dd ((((%1) & 0xFF) << 24) | (S_NULL << 16) | ((%2) & 0xFF))
+%endmacro
+
+%macro _R11_GSTORE 4           ; vaddr (pair base), vdata, off, opbase
+    dd (0xDC000000 | ((%4) << 16) | ((%3) & 0x1FFF))
+    dd ((S_NULL << 16) | (((%2) & 0xFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+; --- loads: (vdst, vaddr pair base, off) ------------------------------------
+%macro R11_GLOBAL_LOAD_U8 3
+    _R11_GLOAD %1, %2, %3, 0x42
+%endmacro
+
+%macro R11_GLOBAL_LOAD_I8 3
+    _R11_GLOAD %1, %2, %3, 0x46
+%endmacro
+
+%macro R11_GLOBAL_LOAD_U16 3
+    _R11_GLOAD %1, %2, %3, 0x4A
+%endmacro
+
+; global_load_b32 vdst, v[addr:addr+1], off
+%macro R11_GLOBAL_LOAD_B32 3
+    _R11_GLOAD %1, %2, %3, 0x52
+%endmacro
+
+%macro R11_GLOBAL_LOAD_B64 3   ; vdst = pair base (v[5:6] -> 5)
+    _R11_GLOAD %1, %2, %3, 0x56
+%endmacro
+
+%macro R11_GLOBAL_LOAD_B128 3  ; vdst = 4-reg group base
+    _R11_GLOAD %1, %2, %3, 0x5E
+%endmacro
+
+; --- stores: (vaddr pair base, vdata, off) - address FIRST, data second -----
+%macro R11_GLOBAL_STORE_B32 3
+    _R11_GSTORE %1, %2, %3, 0x6A
+%endmacro
+
+%macro R11_GLOBAL_STORE_B64 3  ; vaddr = pair base; vdata = 2-reg base
+    _R11_GSTORE %1, %2, %3, 0x6E
+%endmacro
+
+%macro R11_GLOBAL_STORE_B128 3 ; vaddr = pair base; vdata = 4-reg base
+    _R11_GSTORE %1, %2, %3, 0x76
+%endmacro
+
+; ============================================================================
+; Scalar memory (SMEM) - classic SMECMD scalar loads (isa-delta 4.5)
+;
+; gfx1151 SMEM uses the classic (gfx6-11) SMECMD encoding, NOT the gfx12
+; SMEM encoding (the gfx12 bytes decode as `s_load_b32 ... glc` garbage on
+; gfx11). Two dwords:
+;   dw0 = 0xF4000000 | (sdst << 6) | ((sbase >> 1) & 0x3F) | (width << 16)
+;   dw1 = (S_NULL << 25) | (offset & 0x1FFFFF)
+; sdst is the destination base register (single for b32, pair/group base
+; for the wide loads); sbase is the EVEN source-pair base (the field holds
+; sbase>>1). width sel: b32=0x00, b64=0x04, b128=0x08, b256=0x0C. There is
+; no b96 on gfx1151 (design 6.5) - split it into a b64 + b32 load.
+;
+; The offset is a 21-bit SIGNED value in bits[20:0]: -0x100000..0xFFFFF.
+; IMPORTANT (why b32 is NOT a gfx12 copy-promote): the gfx12 R4_S_LOAD_B32
+; masks the offset 24-bit, so a negative offset sign-extends across bits
+; [23:0] (gfx12 -16 -> dw1 0xF8FFFFF0), whereas gfx1151 keeps a 21-bit
+; field with bits[23:21]=0 (gfx1151 -16 -> dw1 0xF81FFFF0). Positive
+; offsets below 2^21 encode identically on both; negative offsets do not.
+; llvm-mc is golden, so every gfx1151 SMEM macro uses the 21-bit mask.
+;
+; Call signature matches the gfx12 R4_S_LOAD_* macros (sdst, sbase, offset)
+; so ported kernels keep their argument order.
+; ============================================================================
+
+%macro R11_S_LOAD_B32 3        ; sdst, sbase (even), ioffset (21-bit signed)
+    dd (0xF4000000 | (((%1) & 0x7F) << 6) | (((%2) >> 1) & 0x3F))
+    dd ((S_NULL << 25) | ((%3) & 0x001FFFFF))
+%endmacro
+
+%macro R11_S_LOAD_B64 3        ; sdst = pair base; sbase (even); ioffset
+    dd (0xF4040000 | (((%1) & 0x7F) << 6) | (((%2) >> 1) & 0x3F))
+    dd ((S_NULL << 25) | ((%3) & 0x001FFFFF))
+%endmacro
+
+%macro R11_S_LOAD_B128 3       ; sdst = 4-reg group base; sbase; ioffset
+    dd (0xF4080000 | (((%1) & 0x7F) << 6) | (((%2) >> 1) & 0x3F))
+    dd ((S_NULL << 25) | ((%3) & 0x001FFFFF))
+%endmacro
+
+%macro R11_S_LOAD_B256 3       ; sdst = 8-reg group base; sbase; ioffset
+    dd (0xF40C0000 | (((%1) & 0x7F) << 6) | (((%2) >> 1) & 0x3F))
+    dd ((S_NULL << 25) | ((%3) & 0x001FFFFF))
+%endmacro
+; ===========================================================================
+; COPY-PROMOTED FROM toolchain/rdna4_gfx12.inc  (design.md S6.1)
+;
+; These 75 macros have byte-identical encodings on gfx1151 (verified by
+; scripts/isa/encdiff.py: class 'same', and isa-delta.md S4).  Copied verbatim
+; so a ported kernel keeps a single include.  Names stay R4_* so encdiff keeps
+; validating them against the golden llvm-mc/objdump decode.
+;
+; Operand-encoder helpers below are arch-independent VOP3 selectors.
+; ===========================================================================
+
+%define R_IMM(n)        (128 + (n))     ; inline int constant 0..64
+%define R_NEG(n)        (192 + (n))     ; inline neg int constant -1..-16
+%define R_VSRC(v)       (256 + (v))     ; VGPR as 9-bit VOP src operand
+
+%macro R4_DS_BPERMUTE_B32 3         ; vdst, vaddr (lane*4), vdata
+    dd 0xDACC0000
+    dd ((((%1) & 0xFF) << 24) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_DS_LOAD_B32 3             ; vdst, vaddr, offset16
+    dd (0xD8D80000 | ((%3) & 0xFFFF))
+    dd ((((%1) & 0xFF) << 24) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_DS_STORE_B32 3            ; vaddr, vdata, offset16
+    dd (0xD8340000 | ((%3) & 0xFFFF))
+    dd ((((%2) & 0xFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+
+%macro R4_S_ADD_CO_CI_U32 3         ; sdst, ssrc0, ssrc1 (op=0x04)
+    dd (0x82000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_ADD_CO_U32 3            ; sdst, ssrc0, ssrc1 (op=0x00)
+    dd (0x80000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_AND_B32 3               ; sdst, ssrc0, ssrc1 (op=0x16)
+    dd (0x8B000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_AND_NOT1_B32 3          ; sdst, ssrc0, ssrc1 (op=0x22)
+    dd (0x91000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_AND_SAVEEXEC_B32 2      ; sdst, ssrc0
+    dd (0xBE802000 | (((%1) & 0x7F) << 16) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_BRANCH 1
+    dd (0xBFA00000 | ((((%1) - ($ + 4)) >> 2) & 0xFFFF))
+%endmacro
+
+
+%macro R4_S_CBRANCH_EXECNZ 1
+    dd (0xBFA60000 | ((((%1) - ($ + 4)) >> 2) & 0xFFFF))
+%endmacro
+
+
+%macro R4_S_CBRANCH_EXECZ 1
+    dd (0xBFA50000 | ((((%1) - ($ + 4)) >> 2) & 0xFFFF))
+%endmacro
+
+
+%macro R4_S_CBRANCH_SCC0 1
+    dd (0xBFA10000 | ((((%1) - ($ + 4)) >> 2) & 0xFFFF))
+%endmacro
+
+
+%macro R4_S_CBRANCH_SCC1 1
+    dd (0xBFA20000 | ((((%1) - ($ + 4)) >> 2) & 0xFFFF))
+%endmacro
+
+
+%macro R4_S_CBRANCH_VCCNZ 1
+    dd (0xBFA40000 | ((((%1) - ($ + 4)) >> 2) & 0xFFFF))
+%endmacro
+
+
+%macro R4_S_CBRANCH_VCCZ 1
+    dd (0xBFA30000 | ((((%1) - ($ + 4)) >> 2) & 0xFFFF))
+%endmacro
+
+
+%macro R4_S_CMP_EQ_U32 2            ; ssrc0, ssrc1 (op=0x06)
+    dd (0xBF060000 | (((%2) & 0xFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+
+%macro R4_S_CMP_GE_U32 2            ; ssrc0, ssrc1 (op=0x09)
+    dd (0xBF090000 | (((%2) & 0xFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+
+%macro R4_S_CMP_LT_U32 2            ; ssrc0, ssrc1 (op=0x0A)
+    dd (0xBF0A0000 | (((%2) & 0xFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+
+%macro R4_S_LSHL_B32 3              ; sdst, ssrc0, ssrc1 (op=0x08)
+    dd (0x84000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_LSHR_B32 3              ; sdst, ssrc0, ssrc1 (op=0x0A)
+    dd (0x85000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_MOV_B32 2               ; sdst, ssrc0
+    dd (0xBE800000 | (((%1) & 0x7F) << 16) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_MOV_B32_LIT 2           ; sdst, imm32
+    dd (0xBE8000FF | (((%1) & 0x7F) << 16))
+    dd (%2)
+%endmacro
+
+
+%macro R4_S_MUL_I32 3               ; sdst, ssrc0, ssrc1 (op=0x2C)
+    dd (0x96000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_NOP 1
+    dd (0xBF800000 | ((%1) & 0xFFFF))
+%endmacro
+
+
+%macro R4_S_OR_B32 3                ; sdst, ssrc0, ssrc1 (op=0x18)
+    dd (0x8C000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_SUB_CO_U32 3            ; sdst, ssrc0, ssrc1 (op=0x01)
+    dd (0x80800000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_S_XOR_B32 3               ; sdst, ssrc0, ssrc1 (op=0x1A)
+    dd (0x8D000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_V_ADD_F32_DPP 4           ; vdst, vsrc0, vsrc1, dpp_ctrl16
+    dd (0x060000FA | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9))
+    dd (0xFF000000 | (((%4) & 0xFFFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_V_ADD_F32_E32 3           ; vdst, src0, vsrc1 (op=0x03)
+    dd ((0x03 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_ADD_F32_LIT 3           ; vdst, imm32, vsrc1
+    dd ((0x03 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | 0xFF)
+    dd (%2)
+%endmacro
+
+
+%macro R4_V_ADD_NC_U32_E32 3        ; vdst, src0, vsrc1 (op=0x25)
+    dd ((0x25 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_AND_B32_E32 3           ; vdst, src0, vsrc1 (op=0x1B)
+    dd ((0x1B << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_ASHRREV_I32_E32 3       ; vdst, src0 (shift), vsrc1 (op=0x1A)
+    dd ((0x1A << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_BFE_I32 4               ; vdst, src0, offset, width (op=0x211)
+    dd (0xD6110000 | ((%1) & 0xFF))
+    dd ((((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_BFE_U32 4               ; vdst, src0, offset, width (op=0x210)
+    dd (0xD6100000 | ((%1) & 0xFF))
+    dd ((((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CMP_EQ_U32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 == vsrc1)
+    dd (0x7C940000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CMP_GE_U32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 >= vsrc1)
+    dd (0x7C9C0000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CMP_GT_F32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 > vsrc1)
+    dd (0x7C280000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CMP_GT_U32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 > vsrc1)
+    dd (0x7C980000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CMP_LE_U32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 <= vsrc1)
+    dd (0x7C960000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CMP_LT_F32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 < vsrc1)
+    dd (0x7C220000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CMP_LT_U32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 < vsrc1)
+    dd (0x7C920000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CMP_NE_U32_E32 2        ; src0, vsrc1 -> vcc_lo = (src0 != vsrc1)
+    dd (0x7C9A0000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CNDMASK_B32_E32 3       ; vdst, src0 (false), vsrc1 (true), implicit vcc_lo (op=0x01)
+    dd ((0x01 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_COS_F32_E32 2           ; vdst, src0 in TURNS = rad/(2*pi) (op=0x36)
+    dd (0x7E006C00 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CVT_F32_F16_E32 2       ; vdst, src0 (op=0x0B)
+    dd (0x7E001600 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CVT_F32_I32_E32 2       ; vdst, src0 (op=0x05)
+    dd (0x7E000A00 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CVT_F32_U32_E32 2       ; vdst, src0 (op=0x06)
+    dd (0x7E000C00 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_CVT_I32_F32_E32 2       ; vdst, src0
+    dd (0x7E001100 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_DOT4_I32_IU8 4          ; vdst, src0(i8x4), src1(u8x4), src2(i32)
+    dd (0xCC164000 | ((%1) & 0xFF))
+    dd (0x18000000 | (((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_EXP_F32_E32 2           ; vdst, src0 (op=0x25, computes 2^x)
+    dd (0x7E004A00 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_FMAC_F32_E32 3          ; vdst += src0 * vsrc1 (op=0x2B)
+    dd ((0x2B << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_FMA_F32 4               ; vdst, src0, src1, src2 (op=0x213)
+    dd (0xD6130000 | ((%1) & 0xFF))
+    dd ((((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_LOG_F32_E32 2           ; vdst, src0 (op=0x27, computes log2(x))
+    dd (0x7E004E00 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_LSHLREV_B32_E32 3       ; vdst, src0 (shift), vsrc1 (op=0x18)
+    dd ((0x18 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_LSHRREV_B32_E32 3       ; vdst, src0 (shift), vsrc1 (op=0x19)
+    dd ((0x19 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_MAD_U32_U24 4           ; vdst, src0, src1, src2 (op=0x20B)
+    dd (0xD60B0000 | ((%1) & 0xFF))
+    dd ((((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_MOV_B32_E32 2           ; vdst, src0 (9-bit)
+    dd (0x7E000200 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_MOV_B32_LIT 2           ; vdst, imm32
+    dd (0x7E0002FF | (((%1) & 0xFF) << 17))
+    dd (%2)
+%endmacro
+
+
+%macro R4_V_MUL_F32_E32 3           ; vdst, src0, vsrc1 (op=0x08)
+    dd ((0x08 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_MUL_F32_LIT 3           ; vdst, imm32, vsrc1
+    dd ((0x08 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | 0xFF)
+    dd (%2)
+%endmacro
+
+
+%macro R4_V_MUL_LO_U32 3            ; vdst, src0, src1 (op=0x32C)
+    dd (0xD72C0000 | ((%1) & 0xFF))
+    dd ((((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_OR_B32_E32 3            ; vdst, src0, vsrc1 (op=0x1C)
+    dd ((0x1C << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_PERM_B32 4              ; vdst, src0, src1, src2
+    dd (0xD6440000 | ((%1) & 0xFF))
+    dd ((((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_RCP_F32_E32 2           ; vdst, src0 (op=0x2A)
+    dd (0x7E005400 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_READFIRSTLANE_B32 2     ; sdst (7-bit), vsrc0 (8-bit VGPR)
+    dd (0x7E000500 | (((%1) & 0x7F) << 17) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R4_V_RNDNE_F32_E32 2         ; vdst, src0
+    dd (0x7E004700 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_RSQ_F32_E32 2           ; vdst, src0 (op=0x2E)
+    dd (0x7E005C00 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_SIN_F32_E32 2           ; vdst, src0 in TURNS = rad/(2*pi) (op=0x35)
+    dd (0x7E006A00 | (((%1) & 0xFF) << 17) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_SUBREV_F32_E32 3        ; vdst, src0, vsrc1 -> vsrc1 - src0 (op=0x05)
+    dd ((0x05 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_SUB_F32_E32 3           ; vdst, src0, vsrc1 -> src0 - vsrc1 (op=0x04)
+    dd ((0x04 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_SUB_NC_U32_E32 3        ; vdst, src0, vsrc1 (op=0x26)
+    dd ((0x26 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+%macro R4_V_XOR_B32_E32 3           ; vdst, src0, vsrc1 (op=0x1D)
+    dd ((0x1D << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+
+
+; Composite wave32 all-lane f32 sum.  Sub-macros are byte-identical; the only
+; gfx12-specific piece was s_wait_dscnt, remapped to s_waitcnt lgkmcnt (gfx11
+; has no separate dscnt -- DS ops increment lgkmcnt).  See isa-delta.md S4.
+%macro R4_WAVE32_SUM_F32 2          ; vdst, vtmp
+    R4_V_ADD_F32_DPP     %1, %1, %1, 0x00B1         ; quad_perm:[1,0,3,2] (xor 1)
+    R4_V_ADD_F32_DPP     %1, %1, %1, 0x004E         ; quad_perm:[2,3,0,1] (xor 2)
+    R4_V_ADD_F32_DPP     %1, %1, %1, 0x0164         ; row_xmask:4         (xor 4)
+    R4_V_ADD_F32_DPP     %1, %1, %1, 0x0168         ; row_xmask:8         (xor 8)
+    R4_V_MOV_B32_E32     %2, R_IMM(64)              ; lane 16 * 4 = 64
+    R4_DS_BPERMUTE_B32   %2, %2, %1                 ; lane 0 reads lane 16
+    R11_S_WAITCNT_LGKM   0                  ; gfx11: DS folds into lgkmcnt (no dscnt)
+    R4_V_ADD_F32_E32     %1, R_VSRC(%1), %2
+%endmacro
+
+
+; =====================================================================
+; BATCH 5 (design 6.2/6.3): dot4 i8 re-derivation, classic min/max, WMMA
+; =====================================================================
+
+; v_dot4_i32_i8 (design 6.3).  gfx12's R4_V_DOT4_I32_I8 encodes iu8 + neg_lo
+; via the 0x78000000 dw1 bits (isa-delta 4.7); gfx1151 instead has a NATIVE
+; signed v_dot4_i32_i8.  This re-derives the macro on the llvm-mc-native gfx11
+; encoding so kernels calling R4_V_DOT4_I32_I8 get correct signed-i8
+; semantics on gfx1151 (the 544 gfx12 call sites must be re-verified for sign
+; handling in F3).  Verified byte-for-byte against llvm-mc gfx1151.
+;   dw0 = 0xCC164000 | dst
+;   dw1 = 0x7C020100 | (src2 << 18) | (src1 << 9) | src0
+;   fields: src0=bits[7:0], src1=bits[16:9], src2=bits[25:18]; the base
+;   carries constant 1-bits at 8, 17 and 26.
+%macro R4_V_DOT4_I32_I8 4           ; vdst, src0(i8x4), src1(i8x4), src2(i32)
+    dd (0xCC164000 | ((%1) & 0xFF))
+    dd (0x7C020100 | (((%4) & 0xFF) << 18) | (((%3) & 0xFF) << 9) | ((%2) & 0xFF))
+%endmacro
+
+
+; v_min_f32 / v_max_f32 (classic, design 6.2).  gfx1151 has NO
+; v_min_num_f32/v_max_num_f32 (llvm-mc rejects them); it offers only the
+; CLASSIC v_min_f32/v_max_f32, which have DIFFERENT NaN semantics (classic
+; propagates NaN, the NUM variants ignore it).  Kernels written against the
+; gfx12 NUM variants must clamp explicitly on gfx11 (isa-delta 4.8).
+;   dw0 = (op << 25) | 0x100 | (dst << 17) | (src1 << 9) | src0
+;   op = 0x0F (min) / 0x10 (max); the 0x100 constant bit distinguishes these
+;   from the gfx12 NUM encodings (which use a 9-bit src0 field).
+%macro R11_V_MIN_F32_E32 3          ; vdst, src0, vsrc1 (op=0x0F)
+    dd ((0x0F << 25) | 0x100 | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R11_V_MAX_F32_E32 3          ; vdst, src0, vsrc1 (op=0x10)
+    dd ((0x10 << 25) | 0x100 | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0xFF))
+%endmacro
+
+
+; WMMA iu8 / iu4 (design 6.2, isa-delta 4.9).  gfx1151 WMMA fragment layout
+; differs from gfx12: iu8 uses 4-VGPR A/B fragments (gfx12 uses 2), and iu4
+; (opcode 0xCC45) is gfx1151-only.  gfx1151 also requires a 4th immediate
+; operand.  iu8 and iu4 share the dw1 layout; only the dw0 opcode nibble
+; differs.  Verified byte-for-byte against llvm-mc gfx1151.
+;   dw0 = 0xCC444000 (iu8) / 0xCC454000 (iu4) | dst
+;   dw1 = 0x1A020100 | (imm << 18) | (B << 9) | A
+;   fields: A=bits[7:0], B=bits[16:9], imm=bits[26:18].
+%macro R11_V_WMMA_I32_16X16X16_IU8 4 ; vdst(8 VGPRs), vA(4 VGPRs), vB(4 VGPRs), imm
+    dd (0xCC444000 | ((%1) & 0xFF))
+    dd (0x1A020100 | (((%4) & 0x1FF) << 18) | (((%3) & 0xFF) << 9) | ((%2) & 0xFF))
+%endmacro
+
+
+%macro R11_V_WMMA_I32_16X16X16_IU4 4 ; vdst(8 VGPRs), vA(2 VGPRs), vB(2 VGPRs), imm
+    dd (0xCC454000 | ((%1) & 0xFF))
+    dd (0x1A020100 | (((%4) & 0x1FF) << 18) | (((%3) & 0xFF) << 9) | ((%2) & 0xFF))
+%endmacro
+

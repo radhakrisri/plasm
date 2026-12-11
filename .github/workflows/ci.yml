@@ -26,6 +26,9 @@ jobs:
     container: ubuntu:26.04
     env:
       LLVM_OBJDUMP: /usr/bin/llvm-objdump
+      # rdna35_gfx11.inc golden-encoding tests (tests/gfx1151) need llvm-mc;
+      # without it they skip silently.
+      LLVM_MC: /usr/bin/llvm-mc
       # Hosted runner CPUs vary; build for the target CPU (Zen 5, as on the
       # strix hosts) instead of -march=native. CI only builds, never runs, it.
       MARCH: znver5

@@ -111,7 +111,10 @@ SOP1/SOP2/SOPC arithmetic (note §4.6 naming), VOP1/VOP2/VOPC/VOP3 ALU
 (`ds_load/store_b32/b64/b96/b128`, `ds_bpermute`, `ds_swizzle`),
 **VOPD dual-issue** (`v_dual_fmac_f32`, `v_dual_mul_f32` — the 8-byte VOPPD32
 encoding is unchanged), **DPP** (`v_add_f32_dpp`, `v_mov_b32_dpp`),
-`s_endpgm`, `s_sleep`, `s_load_b32`, `s_setpc_b64`, scalar `s_cmp_*`.
+`s_endpgm`, `s_sleep`, `s_setpc_b64`, scalar `s_cmp_*`.
+(`s_load_b32` is *not* listed here: its dw0 is identical but its offset field
+is 21-bit on gfx1151 vs 24-bit on gfx12, so negative displacements differ —
+see §4.5.)
 
 > VOPD surviving unchanged is notable: gfx12 kept the RDNA3-era dual-issue
 > encoding, so the dflash2 fast kernels' dual-FMAC paths port at the encoding
@@ -142,7 +145,7 @@ gfx12 split-counter model lets kernels overlap VMEM and LDS waits differently.
 
 | gfx12 | gfx1151 |
 |---|---|
-| `R4_S_BARRIER` = `s_barrier_signal -1` (`0xBE804EC1`) + `s_barrier_wait -1` (`0xBF94FFFF`) | single `s_barrier` (`0xBDBD0000`) |
+| `R4_S_BARRIER` = `s_barrier_signal -1` (`0xBE804EC1`) + `s_barrier_wait -1` (`0xBF94FFFF`) | single `s_barrier` (`0xBFBD0000`) |
 
 `llvm-mc --mcpu=gfx1201` rejects `s_barrier`; `--mcpu=gfx1151` rejects
 `s_barrier_signal`/`s_barrier_wait`. gfx11 has the classic single-instruction
@@ -172,23 +175,30 @@ either drops to vaddr-only MUBUF or uses gfx11 `flat`/buffer forms. This is the
 single largest mechanical rewrite (784 `GLOBAL_LOAD_B32` + 706
 `GLOBAL_STORE_B32` + 640 `B128` loads + 412 `B64` + others).
 
-### 4.5 Scalar memory (SMEM) — B32 same; B64/B96/B128/B256 different op codes
+### 4.5 Scalar memory (SMEM) — B32 dw0 same but offset field differs; B64/B96/B128/B256 different op codes
 
-`s_load_b32` (`0xF4000001`-class) is byte-identical. The wider loads use
-different op encodings:
+`s_load_b32`'s dw0 (`0xF4000001`-class) is byte-identical, but the two archs
+use a different **offset field width**, so b32 is *not* safely copy-promotable:
+gfx12 stores a 24-bit signed offset in dw1[23:0], gfx1151 a **21-bit** signed
+offset in dw1[20:0] (bits [23:21]=0). Positive offsets < 2^21 encode the same;
+negative offsets do not (gfx12 `-16` → dw1 `0xF8FFFFF0`, gfx1151 `-16` →
+`0xF81FFFF0`, both verified with `llvm-mc -show-encoding`). The gfx1151 offset
+range is `-0x100000..0xFFFFF`. The wider loads use different op encodings:
 
 | macro | gfx1201 dw0 | gfx1151 dw0 (from `llvm-mc -show-encoding`) |
 |---|---|---|
-| `R4_S_LOAD_B32` | `0xF4000001` | `0xF4000001` (same) |
+| `R4_S_LOAD_B32` | `0xF4000001` | `0xF4000001` (dw0 same; dw1 offset 21-bit, see above) |
 | `R4_S_LOAD_B64` | `0xF4002001` | `0xF4040001` |
 | `R4_S_LOAD_B96` | `0xF400A001` | *no b96 on gfx11* → two loads (b64+b32) |
 | `R4_S_LOAD_B128` | `0xF4004001` | `0xF4080001` |
 | `R4_S_LOAD_B256` | `0xF4006001` | `0xF40C0001` |
 
-(gfx12 moved the size field; gfx11 encodes it at bits [18:16]-ish — the exact
-bit layout differs, which is why the gfx12 bytes decode as `s_load_b32 ... glc`
-garbage on gfx11.) 292 `R4_S_LOAD_B256` + 286 `B32` + 160 `B64` + 107 `B128`
-invocations; mechanical re-encode, semantics identical.
+(gfx12 moved the size field to bits [14]/[13]/[13+14]/[13+15]; gfx11 encodes
+it at bits [23:16] as 0x00/0x04/0x08/0x0C — the exact bit layout differs, which
+is why the gfx12 bytes decode as `s_load_b32 ... glc` garbage on gfx11.)
+292 `R4_S_LOAD_B256` + 286 `B32` + 160 `B64` + 107 `B128` invocations;
+mechanical re-encode to `R11_S_LOAD_*`, semantics identical (mind the 21-bit
+offset on negative displacements).
 
 ### 4.6 SOP2 carry ops — same bytes, gfx12 renamed them
 
@@ -209,6 +219,22 @@ while gfx1151 decodes the same bytes as plain `v_dot4_i32_i8` (no neg). The
 macro's operand-encoding contract therefore differs between generations:
 544 invocations (qwen4 167, dflash2 345, exl3 32) need re-verification of the
 sign handling, not just re-encoding.
+
+**Resolution (F1, hardware-verified).** The gfx1151 `R4_V_DOT4_I32_I8` macro
+re-derives the encoding as the native signed form — dw1 base `0x7C020100` (not
+gfx12's `0x78000000`). dw1 bits [30:29] are the i8-vs-iu8 **signedness
+selector** (`0x7c` = `v_dot4_i32_i8`, both sources signed; `0x1c` =
+`v_dot4_i32_iu8`), the same `0x60000000` delta as gfx12's `0x78`/`0x18`. Settled
+on **hardware** (strix-1, `kernels/gfx1151` KFD smoke harness, under flock): with
+i8 inputs `v2=0x80FF7F01` (bytes 1,127,-1,-128), `v3=0xFE02FF03` (3,-1,2,-2),
+`v4=0`, `v_dot4_i32_i8 v5,v2,v3,v4` must yield `v5==130` (the signed dot product)
+for the smoke pattern to be written — encoding `...0207127c` gives SMOKE PASS
+256/256, `...0207121c` MISMATCHES every lane ⇒ `0x7c` is the signed-correct
+encoding. ROCm LLVM 24 (strix-1, golden) emits `0x7c` for `v_dot4_i32_i8`, but
+Ubuntu LLVM 21 (the distro llvm-mc CI installs) has a gfx1151 gap and emits the
+iu8 bytes `0x1c`, so the golden-encoding test in
+`tests/gfx1151/test_rdna35_encodings.py` pins the hardware-verified bytes rather
+than trusting whichever llvm-mc is on PATH.
 
 ### 4.8 Min/Max NUM f32 — different op codes, different NaN semantics
 
