@@ -1,0 +1,62 @@
+name: Upstream sync
+
+# Fast-forward this repo's main from powderluv/plasm main (read-only
+# upstream). Never touches any other branch; never force-pushes.
+on:
+  schedule:
+    - cron: "17 */4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write   # push main only
+
+# Never run two syncs at once.
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: fast-forward main from upstream
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history so merge-base checks are exact; auth for pushing
+          # main is set up by the action itself (no token in argv/URLs).
+          fetch-depth: 0
+
+      - name: Fetch upstream main (powderluv/plasm)
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/powderluv/plasm.git
+          git fetch --no-tags upstream main
+
+      - name: Fast-forward main (fails loudly, never force-pushes)
+        run: |
+          set -euo pipefail
+          git fetch origin main:refs/remotes/origin/main
+          # NOTE: fetch into a named ref, not FETCH_HEAD: a second fetch
+          # would clobber FETCH_HEAD.
+          git fetch --no-tags upstream main:refs/remotes/upstream/main
+          # Skip only when upstream adds nothing: upstream/main already
+          # reachable from origin/main.
+          if git merge-base --is-ancestor refs/remotes/upstream/main origin/main; then
+            echo "main already contains upstream main ($(git rev-parse --short refs/remotes/upstream/main)); nothing to do."
+            exit 0
+          fi
+          # Move the local main ref to origin/main, then fast-forward-only
+          # merge upstream's main into it.
+          git switch -C main origin/main
+          if ! git merge --ff-only refs/remotes/upstream/main; then
+            echo "::error::cannot fast-forward main from upstream powderluv/plasm."
+            echo "Upstream main has diverged from this repo's main. This will NOT be"
+            echo "force-pushed. Reconcile main manually (merge or rebase upstream into"
+            echo "it on a branch and PR it in), then re-run this workflow."
+            git log --oneline origin/main..refs/remotes/upstream/main | head -20 || true
+            exit 1
+          fi
+          # Push ONLY main. A plain push is never a force-push: the remote
+          # rejects it if it is not a fast-forward.
+          git push origin main:refs/heads/main
+          echo "main fast-forwarded to $(git rev-parse --short HEAD)."

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# pre-push hook: run the full local gate before pushing.
+# Enable with:  git config core.hooksPath hooks
+exec "$(git rev-parse --show-toplevel)/scripts/verify.sh"
