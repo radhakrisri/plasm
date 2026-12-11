@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# run-one.sh — one full runner cycle on the host (as ghrunner):
+#   1. register an ephemeral runner (register.sh), retrying with backoff;
+#   2. run ONE ephemeral Podman container that takes a single GitHub job and
+#      exits;
+#   3. exit, so the systemd --user unit can start the next cycle.
+#
+# Security model:
+#   * The PAT never leaves register.sh's 0600 header file; this script only
+#     ever sees the JIT config (a short-lived, single-runner registration
+#     token).
+#   * The JIT config reaches the container through a 0600 env file
+#     (`podman run --env-file=...`), never through host argv or a home mount.
+#   * The container gets the GPU devices, read-only ROCm/model mounts and the
+#     shared GPU lock — nothing from any home directory.
+#   * ROCm is a symlink farm (/opt/rocm/llvm -> /etc/alternatives/rocm-llvm ->
+#     core-10.1/lib/llvm).  We resolve each needed subdir to its real directory
+#     on the host and mount THAT, so the container never needs the host's
+#     /etc/alternatives (mounting it would shadow the container's own).
+#
+# Environment overrides (mostly for tests):
+#   PLASM_RUNNER_IMAGE        image:tag            (default plasm-runner:2.339.0)
+#   PLASM_ROCM_DIR            host ROCm tree       (default /opt/rocm)
+#   PLASM_ROCM_SUBDIRS        ROCm subdirs to mount (default "llvm bin lib")
+#   PLASM_MODELS_DIR          model weights        (default /srv/plasm/models)
+#   PLASM_GPU_LOCK            GPU lock file        (default /srv/plasm/gpu.lock)
+#   PLASM_RUNNER_REGISTER_ATTEMPTS  0 = retry forever (default 0)
+#   PLASM_RUNNER_BACKOFF_BASE / _MAX   registration backoff seconds (5 / 300)
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -P "$(dirname "$(readlink -f "$0")")" && pwd)"
+
+IMAGE="${PLASM_RUNNER_IMAGE:-plasm-runner:2.339.0}"
+ROCM_DIR="${PLASM_ROCM_DIR:-/opt/rocm}"
+ROCM_SUBDIRS="${PLASM_ROCM_SUBDIRS:-llvm bin lib}"
+MODELS_DIR="${PLASM_MODELS_DIR:-/srv/plasm/models}"
+GPU_LOCK="${PLASM_GPU_LOCK:-/srv/plasm/gpu.lock}"
+
+REGISTER_ATTEMPTS="${PLASM_RUNNER_REGISTER_ATTEMPTS:-0}"   # 0 = forever
+BACKOFF_BASE="${PLASM_RUNNER_BACKOFF_BASE:-5}"
+BACKOFF_MAX="${PLASM_RUNNER_BACKOFF_MAX:-300}"
+
+log() { printf '%s\n' "run-one: $*" >&2; }
+
+# --- 0. sanity checks ------------------------------------------------------
+for f in "$ROCM_DIR" "$MODELS_DIR" "$GPU_LOCK"; do
+    if [ ! -e "$f" ]; then
+        log "error: required host path missing: $f"
+        exit 1
+    fi
+done
+
+# Resolve each ROCm subdir to a real directory (follows the alternatives
+# symlink farm).  Fail early if one does not resolve.
+rocm_vols=()
+for sub in $ROCM_SUBDIRS; do
+    src="$(readlink -f "$ROCM_DIR/$sub" 2>/dev/null || true)"
+    if [ -z "$src" ] || [ ! -d "$src" ]; then
+        log "error: cannot resolve ROCm subdir: $ROCM_DIR/$sub"
+        exit 1
+    fi
+    rocm_vols+=(--volume "$src:$ROCM_DIR/$sub:ro")
+done
+
+# --- 1. register (with exponential backoff) -------------------------------
+jitconfig=""
+attempt=0
+while true; do
+    attempt=$((attempt + 1))
+    if jitconfig="$("$SCRIPT_DIR/register.sh")"; then
+        break
+    fi
+    if [ "$REGISTER_ATTEMPTS" -gt 0 ] && [ "$attempt" -ge "$REGISTER_ATTEMPTS" ]; then
+        log "error: registration failed $attempt time(s); giving up"
+        exit 1
+    fi
+    if [ "$BACKOFF_BASE" -gt 0 ]; then
+        delay="$BACKOFF_BASE"
+        # delay = BASE * 2^(attempt-1), capped at BACKOFF_MAX
+        for ((i = 1; i < attempt; i++)); do
+            delay=$((delay * 2))
+            if [ "$BACKOFF_MAX" -gt 0 ] && [ "$delay" -gt "$BACKOFF_MAX" ]; then
+                delay="$BACKOFF_MAX"
+            fi
+        done
+        log "registration failed (attempt $attempt); retrying in ${delay}s"
+        sleep "$delay"
+    fi
+done
+
+# --- 2. run one ephemeral container ---------------------------------------
+umask 077
+env_file="$(mktemp "${TMPDIR:-/tmp}/plasm-runner-env.XXXXXX")"
+cleanup() { rm -f "$env_file"; }
+trap cleanup EXIT
+
+# The JIT config is handed to the container as an environment variable via a
+# 0600 env file.  It must not appear in this script's argv (ps-visible) nor in
+# any file mounted somewhere the container user could read it.
+printf 'PLASM_JITCONFIG=%s\n' "$jitconfig" > "$env_file"
+
+log "starting one-shot runner container ($IMAGE)"
+
+# NB: no `exec` here — we want the EXIT trap above to run (removing the 0600
+# env file) after podman exits, and we want podman's exit code to propagate.
+# shellcheck disable=SC2086  # $PLASM_RUNNER_PODMAN_EXTRA_OPTS is word-split on purpose
+podman run --rm \
+    ${PLASM_RUNNER_PODMAN_EXTRA_OPTS:-} \
+    --device /dev/kfd \
+    --device /dev/dri \
+    --group-add keep-groups \
+    --env-file "$env_file" \
+    "${rocm_vols[@]}" \
+    --volume "$MODELS_DIR:$MODELS_DIR:ro" \
+    --volume "$GPU_LOCK:$GPU_LOCK" \
+    --workdir /home/runner \
+    "$IMAGE" \
+    sh -c 'exec ./run.sh --jitconfig "$PLASM_JITCONFIG"'
