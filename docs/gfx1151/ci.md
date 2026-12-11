@@ -70,6 +70,31 @@ forward with `git merge --ff-only` and pushes **only `main`**. If upstream has
 diverged it fails loudly and never force-pushes; no other branch is ever
 touched. `main` is a mirror of upstream and is never edited by hand.
 
+After fast-forwarding, a follow-up step (`scripts/ci/sync_status.py`, unit-
+tested) checks whether `main` is now ahead of `gfx1151-integration` and opens
+or updates a **tracking issue** (label `upstream-sync`) when it is — an auto-
+opened sync PR would get no CI, because PRs opened with the default
+`GITHUB_TOKEN` do not trigger `pull_request` workflows. The sync PR itself is
+opened by a human following `docs/gfx1151/UPSTREAMING.md`.
+
+## Merge rules
+
+These apply to **every** PR into `gfx1151-integration`:
+
+1. **Update the branch from `gfx1151-integration`** (merge it in, don't
+   rebase a PR branch), then **wait for `ci-ok` — including the `gpu` job —
+   green on the new head** before merging. Repeat whenever the integration
+   branch moves before the merge. The coordinator re-checks this too.
+2. **Feature PRs are squash-merge only.** One feature = one squash commit on
+   `gfx1151-integration`.
+3. **Sync PRs `main` → `gfx1151-integration` use a regular merge commit** —
+   the only PR type allowed to. This preserves upstream ancestry so later
+   syncs stay clean. In a sync merge, conflicts in changes we also carry
+   resolve in favour of **upstream's version**. Full procedure and the
+   upstream-PR process (currently ON HOLD): `docs/gfx1151/UPSTREAMING.md`.
+4. **Upstream PR branches start from `main`**, never from the integration
+   branch, and are only opened when the repo owner allows it.
+
 ## Running the gate on a Strix Halo host
 
 Host details (aliases, users, paths) live in `devenv.yaml` (untracked). Use
