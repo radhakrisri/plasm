@@ -115,7 +115,9 @@ class SmokeModesTest(unittest.TestCase):
             self.assertIn(mode, self.text)
 
     def test_long_mode_covers_at_least_200_dispatches_by_default(self):
-        m = re.search(r"SMOKE_LONG_DEFAULT_DISPS\s+equ?\s+(\d+)", self.text)
+        # nasm spelling is "%define NAME 256" ("NAME equ 256" is the MASM one)
+        m = re.search(r"(?:%define\s+SMOKE_LONG_DEFAULT_DISPS|"
+                      r"SMOKE_LONG_DEFAULT_DISPS\s+equ)[ \t]+(\d+)", self.text)
         self.assertIsNotNone(m, "kfd_smoke.asm must define SMOKE_LONG_DEFAULT_DISPS")
         self.assertGreaterEqual(int(m.group(1)), 200)
 
