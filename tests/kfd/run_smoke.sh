@@ -7,11 +7,11 @@
 #   tests/kfd/run_smoke.sh [-h HOST] [-n RUNS] [-p PASS_MARKER] <binary>
 #
 #   <binary>       path to the smoke executable, relative to the repo root
-#                  on the remote host work dir (default: remote ~/work/s2-kfd)
+#                  on the remote host work dir (default: remote ~/work/f2-kfd)
 #   -h HOST        ssh alias (default: strix-1)
 #   -n RUNS        number of runs; all must pass (default: 1)
 #   -p MARKER      substring that marks a PASS line (default: "SMOKE PASS")
-#   -d REMOTE_DIR  remote working dir (default: ~/work/s2-kfd)
+#   -d REMOTE_DIR  remote working dir (default: ~/work/f2-kfd)
 #
 # Exit code: 0 if every run printed the PASS marker and exited 0, else 1.
 # Every run is wrapped in `flock /srv/plasm/gpu.lock` (shared GPU hosts).
@@ -21,7 +21,7 @@ set -euo pipefail
 host=strix-1
 runs=1
 marker="SMOKE PASS"
-rdir='$HOME/work/s2-kfd'
+rdir='$HOME/work/f2-kfd'
 timeout_s=60
 
 while getopts "h:n:p:d:t:" opt; do

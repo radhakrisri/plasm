@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels/gfx1151/proto/k_smoke.asm - Hand-Assembled RDNA 3.5 (gfx1151) Smoke Kernel
+; kernels/gfx1151/k_smoke.asm - Hand-Assembled RDNA 3.5 (gfx1151) Smoke Kernel
 ;
 ; Implements: out[tid] = tid * 3 + base (256 threads, Wave32)
 ; Layout:
@@ -30,7 +30,7 @@
 ; ============================================================================
 
 bits 64
-%include "../../../toolchain/rdna4_gfx12.inc"
+%include "../../toolchain/rdna4_gfx12.inc"
 
 ; 64-byte HSA kernel_descriptor_t (entry_off=256 REQUIRED for 256B COMPUTE_PGM alignment!)
 ; The descriptor fields are queue-level SH register values (PGM_RSRC1/2/3
