@@ -20,7 +20,7 @@ $(BUILD)/kfd_smoke: $(BUILD)/kfd_smoke.o $(BUILD)/kfd.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 verify: $(BUILD)/k_smoke.bin $(BUILD)/kfd_smoke
-	python3 ../../../toolchain/rdna.py --skip-desc 256 $(BUILD)/k_smoke.bin
+	python3 ../../../toolchain/rdna.py --arch gfx1151 --skip-desc 256 $(BUILD)/k_smoke.bin
 	! readelf -lW $(BUILD)/kfd_smoke | grep -q INTERP
 	readelf -lW $(BUILD)/kfd_smoke | grep GNU_STACK
 

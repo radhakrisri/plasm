@@ -1,9 +1,9 @@
 ; ============================================================================
-; kernels/gfx1201/kfd.asm - Pure x86-64 NASM Zero-Libc /dev/kfd Direct PM4 Driver
+; kernels/gfx1151/proto/kfd.asm - Pure x86-64 NASM Zero-Libc /dev/kfd Direct PM4 Driver
 ;
 ; Zero ROCm, zero libhsa, zero libc, zero C code.
 ; Talks directly to /dev/kfd + /dev/dri/renderD<minor> via raw Linux syscalls
-; for AMD RDNA4 (gfx1201 / Navi 48) Direct PM4 compute dispatch
+; for AMD RDNA 3.5 (gfx1151 / Strix Halo) Direct PM4 compute dispatch
 ; (KFD_QUEUE_TYPE_COMPUTE = 0).
 ;
 ; Exports (exact ABI preserved):
@@ -1139,16 +1139,6 @@ kfd_sync:
     mov rdi,[rbx]
     call kfd_print_hex64
     mov rdi,r12
-    call kfd_print_hex64
-    ; Debug2: ring[0] (init hdr), ring[32] (dispatch hdr), wptr BO readback
-    mov rax,[va_ring]
-    mov rdi,[rax]
-    call kfd_print_hex64
-    mov rax,[va_ring]
-    mov rdi,[rax+128]
-    call kfd_print_hex64
-    mov rax,[va_ptrs]
-    mov rdi,[rax]
     call kfd_print_hex64
     mov rax,-1
     jmp .ret

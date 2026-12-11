@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels/gfx1201/kfd_consts.inc - Linux 7.0 AMDKFD ioctl ABI & HSA AQL Layout
+; kernels/gfx1151/proto/kfd_consts.inc - Linux 7.0 AMDKFD ioctl ABI & HSA AQL Layout
 ;
 ; Verified directly against /usr/include/linux/kfd_ioctl.h on shark-a.
 ; ============================================================================
@@ -61,7 +61,7 @@
 %define KFD_QUEUE_TYPE_COMPUTE      0
 %define KFD_QUEUE_TYPE_COMPUTE_AQL  2
 
-; --- GFX12 (RDNA4) PM4 SH_REG offsets (relative to SET_SH_REG_START 0x2C00) ---
+; --- GFX11 (RDNA 3.5 / gfx1151) PM4 SH_REG offsets (relative to SET_SH_REG_START 0x2C00) ---
 %define SH_COMPUTE_START_X          0x0204
 %define SH_COMPUTE_NUM_THREAD_X     0x0207
 %define SH_COMPUTE_PGM_LO           0x020C
@@ -72,7 +72,9 @@
 %define SH_COMPUTE_PGM_RSRC3        0x0228
 %define SH_COMPUTE_USER_DATA_0      0x0240
 
-; --- GFX12 (RDNA4) PM4 Packet Headers & Flags ---
+; --- GFX11 (RDNA 3.5 / gfx1151) PM4 Packet Headers & Flags ---
+; (header encodings verified draining on gfx1151; GCR values proven for the
+;  SYS acquire on strix-1 — the BAR variant is untested on gfx1151)
 %define PM4_NOP_1DW                 0xFFFF1000
 %define PM4_EVENT_WRITE_CS_FLUSH    0xC0004600
 %define PM4_CS_PARTIAL_FLUSH_OFFLD  0x80000407

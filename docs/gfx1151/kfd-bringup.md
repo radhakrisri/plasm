@@ -104,7 +104,8 @@ Result on strix-1: `AMDKFD_IOC_CREATE_QUEUE` succeeds; the smoke now reaches
 PM4 dispatch, which currently **times out** (15 s sync timeout, rptr stuck
 at 0, no kernel errors in `journalctl -k`). Next step: convert the PM4
 packet sequence (init SH regs, DISPATCH) from the gfx12 (RDNA4) format to
-the gfx9/10/11 (soc15) format.
+the gfx9/10/11 (soc15) format. **(Superseded — see section 4: the PM4
+packet format was never the problem; the dispatched kernel code was.)**
 
 ## 3. Host facts (strix-1, KFD topology node 1)
 
@@ -127,3 +128,70 @@ LPDDR5 256-bit shared with the CPU. Kernel cmdline:
 
 (TODO: apertures via AMDKFD_IOC_GET_PROCESS_APERTURES_NEW, bandwidth
 measurements VRAM vs GTT, queue/PM4 deltas, prototype results.)
+
+## 4. Queue-never-drains root cause: the smoke shader was gfx12 code (GREEN)
+
+**Root cause.** `k_smoke.asm` was assembled from `rdna4_gfx12.inc`:
+`s_load_b96`, `s_wait_kmcnt` and the gfx12 `global_store` encoding. None of
+those exist / fault on gfx1151 (RDNA 3.5, gfx11 family): `s_load_b96` and
+the split waitcnts are gfx12-only, and the gfx12 global-store form faults.
+The dispatched wave hung, so the trailing `RELEASE_MEM` never ran and the CP
+never wrote `rptr` back — the 15 s sync timeout with `rptr=0` was a hung
+shader, **not** a queue-setup or PM4-packet-format problem.
+
+**Evidence chain (mechanical diff, no desk-checking):**
+
+1. **Setup-identity diff.** Both programs (`kfd.asm` and
+   `tests/kfd/probe_doorbell.py`) were instrumented to dump every ioctl arg
+   struct in hex right before each syscall (`PLASM_KFD_TRACE`), plus
+   `strace -f -X verbose` captures of both. Field-by-field: ACQUIRE_VM,
+   every ALLOC_MEMORY_OF_GPU (va/size/flags/handle/mmap_offset),
+   MAP_MEMORY_TO_GPU, CREATE_QUEUE (ring/eop/ptrs/cwsr addresses, sizes,
+   ctl_stack_size, queue_type/priority) and the doorbell mmap
+   (`0xdf86000000000000`, len 8192, MAP_SHARED) are **identical**. The only
+   remaining difference was the ring contents at the DISPATCH_DIRECT slot.
+2. **ROCr-ioctl A/B** (commit `5ce691d`): issuing ROCr's
+   GET_PROCESS_APERTURES_NEW / SET_MEMORY_POLICY / RUNTIME_ENABLE changes
+   nothing — disproved as a hypothesis.
+3. **Filler bisect.** Replacing the 5-dword DISPATCH_DIRECT with the
+   harness's safe SET_SH_REG filler (same 70-dword stream, same process,
+   same queue) makes the stream drain `rptr 0->70` and land the
+   RELEASE_MEM write — proving the CP consumes the ring fine and localizing
+   the stall to the dispatch packet's *execution*.
+4. **Golden gfx1151 code.** Replacing only the kernel code bytes with
+   `llvm-mc -triple=amdgcn -mcpu=gfx1151` output for
+   `out[tid] = tid*3 + base` (s_load_b32/s_load_b64/s_waitcnt lgkmcnt/
+   v_mad_u32_u24/v_lshlrev_b32_e32/global_store_b32/s_endpgm, 44 bytes)
+   passes: 256/256 outputs, 20/20 runs, zero kernel-log faults.
+
+**Change list (this PR):**
+
+- `kernels/gfx1151/proto/k_smoke.asm`: code section replaced with the
+  44-byte llvm-mc-golden gfx1151 blob (literal `db` bytes + the exact
+  `.s` source in comments; TODO(F1) to swap in `rdna35_gfx11.inc` macros).
+  The 256-byte HSA descriptor is unchanged — its fields are queue-level SH
+  register values with identical gfx11/gfx12 semantics.
+- `kernels/gfx1151/proto/kfd_smoke.asm`: banners `KFD-GFX1201` ->
+  `KFD-GFX1151` ("RDNA4" -> "RDNA3.5"), stale gfx1201/Navi-48 header
+  comments fixed.
+- `kernels/gfx1151/proto/kfd.asm`: removed the S2b WIP debug prints from
+  the sync-timeout path; header comments fixed.
+- `kernels/gfx1151/proto/kfd_consts.inc`: GFX12 -> GFX11 section comment
+  labels (values unchanged; SH reg offsets and packet headers verified
+  draining on gfx1151).
+- `kernels/gfx1151/proto/Makefile`: `make verify` now pins
+  `rdna.py --arch gfx1151`.
+
+**Result:** `tests/kfd/run_smoke.sh -n 100` -> **PASSED 100/100** on
+strix-1 under `flock /srv/plasm/gpu.lock` (red: gfx12 shader hung the wave;
+green: gfx1151 shader, 256/256 outputs every run).
+
+**Follow-ups (not in this PR):**
+
+- F1: replace the literal blob with `toolchain/rdna35_gfx11.inc` macros
+  (`R11_S_LOAD_B32`/`R11_S_LOAD_B64`/`R11_S_WAITCNT_LGKM`/
+  `R11_GLOBAL_STORE_B32` + the gfx12-identical promoted macros).
+- `PM4_GCR_BAR_GFX12` (subsequent-dispatch acquire GCR) is untested on
+  gfx1151 — the smoke dispatches once per process with the SYS GCR.
+- Multi-dispatch / auto-kick paths (dispatch #16, every 64) untested on
+  gfx1151.
