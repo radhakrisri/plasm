@@ -139,6 +139,8 @@ class TestRdna35Gfx11Encodings(unittest.TestCase):
                 )
 
     # --- global_store_b32 (64-bit V_MUBUF, saddr operand required) --------
+    # Operand order matches llvm-mc/clang and the gfx12 R4 macro: the
+    # ADDRESS (vaddr) comes first, the DATA (vdata) second.
     def test_global_store_b32(self):
         cases = (
             (5, 6, 2, 16),
@@ -147,13 +149,84 @@ class TestRdna35Gfx11Encodings(unittest.TestCase):
             (100, 200, 100, 64),
             (255, 254, 104, 4095),
         )
-        for vdata, vaddr, saddr, off in cases:
-            with self.subTest(vdata=vdata, vaddr=vaddr, saddr=saddr, off=off):
+        for vaddr, vdata, saddr, off in cases:
+            with self.subTest(vaddr=vaddr, vdata=vdata, saddr=saddr, off=off):
                 self.check(
-                    f"R11_GLOBAL_STORE_B32 {vdata}, {vaddr}, {saddr}, {off}",
-                    f"global_store_b32 v{vdata}, v{vaddr}, s[{saddr}:{saddr + 1}] "
+                    f"R11_GLOBAL_STORE_B32 {vaddr}, {vdata}, {saddr}, {off}",
+                    f"global_store_b32 v{vaddr}, v{vdata}, s[{saddr}:{saddr + 1}] "
                     + (f"offset:{off}" if off else ""),
                 )
+
+    # --- global load/store widths: remaining ops (batch 2) -----------------
+    # 64-bit V_MUBUF op bases (dw0 bits [23:16]): load u8=0x42 i8=0x46
+    # u16=0x4A b32=0x52 b64=0x56 b128=0x5E; store b32=0x6A b64=0x6E
+    # b128=0x76. Pair-register operands take the pair base (v[5:6] -> 5).
+    # Each width is checked with a non-zero 13-bit signed offset and with
+    # offset:0.
+    def test_global_load_widths(self):
+        cases = (
+            ("R11_GLOBAL_LOAD_U8 5, 6, 2, 16",
+             "global_load_u8 v5, v6, s[2:3] offset:16"),
+            ("R11_GLOBAL_LOAD_U8 5, 6, 2, 0",
+             "global_load_u8 v5, v6, s[2:3] offset:0"),
+            ("R11_GLOBAL_LOAD_I8 5, 6, 2, 16",
+             "global_load_i8 v5, v6, s[2:3] offset:16"),
+            ("R11_GLOBAL_LOAD_I8 5, 6, 2, 0",
+             "global_load_i8 v5, v6, s[2:3] offset:0"),
+            ("R11_GLOBAL_LOAD_U16 5, 6, 2, 16",
+             "global_load_u16 v5, v6, s[2:3] offset:16"),
+            ("R11_GLOBAL_LOAD_U16 100, 200, 100, -16",
+             "global_load_u16 v100, v200, s[100:101] offset:-16"),
+            ("R11_GLOBAL_LOAD_U16 5, 6, 2, 0",
+             "global_load_u16 v5, v6, s[2:3] offset:0"),
+            # pair widths: macro takes the pair base register
+            ("R11_GLOBAL_LOAD_B64 5, 7, 2, 16",
+             "global_load_b64 v[5:6], v7, s[2:3] offset:16"),
+            ("R11_GLOBAL_LOAD_B64 5, 7, 2, 0",
+             "global_load_b64 v[5:6], v7, s[2:3] offset:0"),
+            ("R11_GLOBAL_LOAD_B128 5, 7, 2, 16",
+             "global_load_b128 v[5:8], v7, s[2:3] offset:16"),
+            ("R11_GLOBAL_LOAD_B128 5, 7, 2, 0",
+             "global_load_b128 v[5:8], v7, s[2:3] offset:0"),
+            ("R11_GLOBAL_STORE_B64 5, 6, 2, 16",
+             "global_store_b64 v5, v[6:7], s[2:3] offset:16"),
+            ("R11_GLOBAL_STORE_B64 5, 6, 2, 0",
+             "global_store_b64 v5, v[6:7], s[2:3] offset:0"),
+            ("R11_GLOBAL_STORE_B128 5, 6, 2, 16",
+             "global_store_b128 v5, v[6:9], s[2:3] offset:16"),
+            ("R11_GLOBAL_STORE_B128 5, 6, 2, 0",
+             "global_store_b128 v5, v[6:9], s[2:3] offset:0"),
+        )
+        for nasm_call, llvm_src in cases:
+            with self.subTest(case=nasm_call):
+                self.check(nasm_call, llvm_src)
+
+    # --- "off" form: 64-bit VGPR-pair address, S_NULL resource -------------
+    # What clang emits for pointer arithmetic without a resource descriptor:
+    #   global_load_b32  vdst, v[addr:addr+1], off [, offset:N]
+    #   global_store_b32 v[addr:addr+1], vdata, off [, offset:N]
+    # Encoding is identical to the saddr form with saddr = S_NULL (0x7C);
+    # the vaddr field holds the pair base (the pair is implicit).
+    def test_global_off_form(self):
+        cases = (
+            ("R11_GLOBAL_LOAD_B32_OFF 5, 6, 16",
+             "global_load_b32 v5, v[6:7], off offset:16"),
+            ("R11_GLOBAL_LOAD_B32_OFF 5, 6, 0",
+             "global_load_b32 v5, v[6:7], off offset:0"),
+            ("R11_GLOBAL_LOAD_B32_OFF 255, 250, -16",
+             "global_load_b32 v255, v[250:251], off offset:-16"),
+            ("R11_GLOBAL_LOAD_B64_OFF 5, 7, 0",
+             "global_load_b64 v[5:6], v[7:8], off"),
+            ("R11_GLOBAL_STORE_B32_OFF 0, 2, 0",
+             "global_store_b32 v[0:1], v2, off"),
+            ("R11_GLOBAL_STORE_B32_OFF 4, 2, 16",
+             "global_store_b32 v[4:5], v2, off offset:16"),
+            ("R11_GLOBAL_STORE_B64_OFF 6, 5, 0",
+             "global_store_b64 v[6:7], v[5:6], off"),
+        )
+        for nasm_call, llvm_src in cases:
+            with self.subTest(case=nasm_call):
+                self.check(nasm_call, llvm_src)
 
 
 if __name__ == "__main__":
