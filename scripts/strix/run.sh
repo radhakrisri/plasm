@@ -37,7 +37,7 @@ branch="$(git -C "$repo_root" rev-parse --abbrev-ref HEAD)"
 dest="~/work/${branch//\//-}"
 # Remote path: unquoted $HOME so tilde-free expansion always works inside
 # the (possibly nested, single-quoted) remote command.
-dest_remote="\$HOME/work/${branch}"
+dest_remote="\$HOME/work/${branch//\//-}"
 
 # Build the remote command. shlex.quote keeps arguments with spaces safe
 # through both the remote shell and the inner `bash -c`.
