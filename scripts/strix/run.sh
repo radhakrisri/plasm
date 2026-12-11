@@ -34,7 +34,7 @@ shift
 repo_root="$(git rev-parse --show-toplevel)"
 branch="$(git -C "$repo_root" rev-parse --abbrev-ref HEAD)"
 [ "$branch" != "HEAD" ] || { echo "run.sh: detached HEAD; check out a branch" >&2; exit 2; }
-dest="~/work/${branch}"
+dest="~/work/${branch//\//-}"
 # Remote path: unquoted $HOME so tilde-free expansion always works inside
 # the (possibly nested, single-quoted) remote command.
 dest_remote="\$HOME/work/${branch}"
