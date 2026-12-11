@@ -51,7 +51,7 @@ jobs:
           export DEBIAN_FRONTEND=noninteractive
           apt-get update
           apt-get install -y --no-install-recommends \
-            nasm make gcc libc6-dev binutils python3 python3-yaml llvm
+            nasm make gcc libc6-dev binutils python3 python3-yaml llvm jq
           nasm -v
           "$LLVM_OBJDUMP" --version
 

@@ -30,7 +30,7 @@ unified memory, kernel cmdline `ttm.pages_limit=29360128 ttm.page_pool_size=2936
 | 2.4 | Hugging Face token in `~/.config/environment.d/10-hf.conf` (`HF_TOKEN=…`), mode **600**. The file must end in `.conf`, or systemd ignores it. Non-interactive SSH does **not** load `environment.d`, so scripts source it with `set -a; . <file>; set +a`. | manual | `stat -c %a <file>` → 600 |
 | 2.5 | CI runner PAT in `~/.config/environment.d/99-plasm-ci-runner.conf` (`PLASM_CI_RUNNER_GH_PAT=…`), mode **600**. Fine-grained PAT, this repo only, *Administration: read/write*. | manual | `GET /repos/<owner>/plasm/actions/runners` → 200 |
 | 2.6 | Model weights: `unsloth/Qwen4-35B-A3B-GGUF`, quant **UD-Q4_K_M** (2-part split, 23.7 + 11.5 GB) in `/srv/plasm/models/qwen4-35b-a3b/` (downloaded to `~/models`, then moved), with `SHA256SUMS` matching Hugging Face's LFS oids (`d37d1909…`, `419b9385…`). Lemonade's UD-Q4_K_XL copy was **not** reusable: plasm's loaders expect the per-tensor quant types of Q4_K_M. | `curl -H @<0600 header file>` download (see §4) | `cd <model_dir>/qwen4-35b-a3b && sha256sum -c SHA256SUMS` |
-| 2.7 | `ghrunner` user for the self-hosted CI runner: groups `video`,`render`; subuid/subgid ranges; linger on | `sudo useradd -m -s /bin/bash -G render,video ghrunner; sudo loginctl enable-linger ghrunner` | `id ghrunner; loginctl show-user ghrunner -p Linger` |
+| 2.7 | `ghrunner` user for the self-hosted CI runner: groups `video`,`render`; exactly ONE subuid/subgid range (`165536:65536`); linger on | `sudo useradd -m -s /bin/bash -G render,video ghrunner; sudo loginctl enable-linger ghrunner` (no extra subuid/subgid ranges) | `id ghrunner; loginctl show-user ghrunner -p Linger; grep ghrunner /etc/subuid /etc/subgid` |
 | 2.8 | Linger for the SSH user (user services survive logout) | `loginctl enable-linger` (no sudo needed) | `loginctl show-user $USER -p Linger` |
 | 2.9 | Rootless Podman 5.7 (crun, overlay) can reach the GPU | preinstalled | `podman run --rm --device /dev/kfd --device /dev/dri --group-add keep-groups ubuntu:24.04 sh -c 'exec 3<>/dev/kfd && echo ok'` |
 | 2.10 | Shared tree `/srv/plasm` (rks rw, others r): `models/` holds the weights, and `gpu.lock` is the host lock. `ghrunner` gets its own PAT copy at `~ghrunner/.config/plasm-runner/github-token` (600). Re-run the script after rotating the PAT. | `sudo bash plasm-runner-prep.sh` (script in Appendix A) | `sudo -u ghrunner test -r /srv/plasm/models/qwen4-35b-a3b/SHA256SUMS` |
@@ -74,11 +74,18 @@ unified memory, kernel cmdline `ttm.pages_limit=29360128 ttm.page_pool_size=2936
 
 - Rootless Podman can't stop containers reaching the LAN without root
   firewall rules. Fork-PR approval plus same-repo-only GPU jobs are the guardrails.
-- **`ghrunner` must have exactly one subuid/subgid range.** `useradd` already assigns
-  one (e.g. `165536:65536`); adding a second, overlapping range (`200000:65536`) breaks
-  every rootless Podman call with `newuidmap: write to uid_map failed: Invalid argument`.
-  Fix: `sudo usermod --del-subuids 200000-265535 --del-subgids 200000-265535 ghrunner`
-  (row 2.7 no longer adds a range).
+- **`ghrunner` must have exactly ONE subuid/subgid range, fixed at `165536:65536`**
+  (i.e. `165536-231071`). `useradd` already assigns one; adding a second, overlapping
+  range (e.g. `200000:65536`) breaks every rootless Podman call with
+  `newuidmap: write to uid_map failed: Invalid argument`.
+  Gotcha: `usermod --del-subuids 200000-265535 ghrunner` does NOT restore the
+  original range — shadow-utils *splits* the remaining range, leaving
+  `165536-199999` (plus an empty remainder), which is also wrong. The fix is to
+  remove the split remnant and re-add the canonical range:
+  `sudo usermod --del-subuids 165536-199999 --del-subgids 165536-199999 ghrunner`
+  then `sudo usermod --add-subuids 165536-231071 --add-subgids 165536-231071 ghrunner`.
+  Verify with `grep ghrunner /etc/subuid /etc/subgid`: both must show exactly
+  `ghrunner:165536:65536`. (Row 2.7 no longer adds a range.)
 
 ## Appendix A: `plasm-runner-prep.sh`
 
