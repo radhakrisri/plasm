@@ -39,6 +39,27 @@ EF_AMDGPU_MACH_AMDGCN_GFX1201 = 0x4E
 EF_AMDGPU_MACH_AMDGCN_GFX1151 = 0x4A
 
 
+def extract_macros(inc_text: str) -> str:
+    """Keep only %define lines and %macro...%endmacro blocks."""
+    out, inside = [], False
+    for raw in inc_text.splitlines():
+        line = raw.split(";", 1)[0].rstrip()
+        if re.match(r"^\s*%\s*define\s", line, re.IGNORECASE):
+            out.append(raw.rstrip())
+            continue
+        if MACRO_RE.match(line):
+            inside = True
+            out.append(raw.rstrip())
+            continue
+        if ENDMACRO_RE.match(line):
+            inside = False
+            out.append(raw.rstrip())
+            continue
+        if inside:
+            out.append(raw.rstrip())
+    return "\n".join(out) + "\n"
+
+
 def parse_macros(inc_text: str) -> dict:
     """Parse a NASM include: macro name -> (arity, emitted dword count).
 
@@ -111,13 +132,23 @@ def _disasm_text(objdump_out: str) -> str:
 
 
 def classify_objdump(out_gfx12: str, out_gfx11: str) -> str:
-    """Classify a macro's bytes: same / different / absent on gfx11."""
+    """Classify a macro's bytes: same / different / partial / absent on gfx11.
+
+    `partial` = a multi-instruction sequence where gfx1151 decodes some
+    instructions but not all (e.g. a DPP reduction containing s_wait_dscnt).
+    """
     t12 = _disasm_text(out_gfx12)
     t11 = _disasm_text(out_gfx11)
-    if not t11 or any(
-        tok in t11
-        for tok in (".long", ".4byte", "<unknown>", "invalid", "bad")
-    ):
+    bad = any(tok in t11 for tok in (".long", ".4byte", "<unknown>", "invalid", "bad"))
+    if not t11:
+        return "absent"
+    if bad:
+        valid = [
+            ln for ln in t11.splitlines()
+            if not any(tok in ln for tok in (".long", ".4byte", "<unknown>"))
+        ]
+        if valid:
+            return "partial"
         return "absent"
     return "same" if t12 == t11 else "different"
 
@@ -151,8 +182,17 @@ def wrap_amdgpu_elf(code: bytes, sym_name: str = "kernel",
     return ehdr + code + shstrtab + strtab + pad + symtab + shdrs
 
 
-def gen_nasm_probe(macros: dict, inc_paths=()) -> str:
+# Macros whose default operand 1 is not a legal instantiation (e.g. WMMA needs
+# 4-aligned VGPR fragment operands). Re-instantiate with these instead.
+DEFAULT_OVERRIDES = {
+    "R4_V_WMMA_I32_16X16X16_I8": [16, 280, 272, 272],   # C/D=v16, A=v24, B=v16
+    "R4_V_WMMA_F32_16X16X16_FP8_FP8": [16, 280, 272, 272],
+}
+
+
+def gen_nasm_probe(macros: dict, inc_paths=(), overrides=None) -> str:
     """NASM source including the macro definitions and invoking each once."""
+    overrides = overrides or DEFAULT_OVERRIDES
     lines = ["bits 64"]
     for inc in inc_paths:
         lines.append(f'%include "{inc}"')
@@ -160,7 +200,9 @@ def gen_nasm_probe(macros: dict, inc_paths=()) -> str:
     for name, (arity, ndwords) in sorted(macros.items()):
         if ndwords == 0 or not name.startswith("R4_"):
             continue
-        if arity == 0:
+        if name in overrides:
+            args = ", ".join(str(a) for a in overrides[name])
+        elif arity == 0:
             args = ""
         elif "BRANCH" in name:
             args = "encdiff_probe_lbl"
@@ -190,16 +232,19 @@ def run_probe(root: Path, incs, llvm_bin: str, cpus=("gfx1201", "gfx1151")) -> d
     objdump = str(Path(llvm_bin) / "llvm-objdump")
     macros = {}
     origin = {}
-    inc_abs = []
     for inc in incs:
-        text = (root / inc).read_text()
-        inc_abs.append(str((root / inc).resolve()))
+        text = extract_macros((root / inc).read_text())
         for name, spec in parse_macros(text).items():
-            if name not in macros:
-                macros[name] = spec
-                origin[name] = inc
+            macros[name] = spec  # last definition wins (NASM semantics)
+            origin[name] = inc
 
     with tempfile.TemporaryDirectory() as td:
+        # Write extracted macro-only copies next to each other so %include works.
+        extracted = Path(td) / "macros_extracted.inc"
+        extracted.write_text("".join(
+            extract_macros((root / inc).read_text()) for inc in incs
+        ))
+        inc_abs = [str(extracted)]
         probe = Path(td) / "probe.asm"
         probe.write_text(gen_nasm_probe(macros, inc_abs))
         binpath = Path(td) / "probe.bin"

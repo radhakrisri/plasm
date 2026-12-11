@@ -43,6 +43,42 @@ FIXTURE_INC = """\
 """
 
 
+class GenProbeOverridesTest(unittest.TestCase):
+    def test_operand_overrides(self):
+        # Macros whose default operand 1 is illegal (e.g. WMMA needs 4-aligned
+        # VGPR fragment operands) can be re-instantiated with legal operands.
+        macros = {"R4_WMMA": (4, 2), "R4_SOP": (1, 1)}
+        out = encdiff.gen_nasm_probe(macros, overrides={"R4_WMMA": [16, 280, 272, 272]})
+        self.assertIn("R4_WMMA 16, 280, 272, 272", out)
+        self.assertIn("R4_SOP 1", out)
+
+
+class ExtractMacrosTest(unittest.TestCase):
+    def test_extracts_only_macro_blocks(self):
+        text = (
+            "bits 64\n"
+            "%include \"x.inc\"\n"
+            "%macro T_A 1\n"
+            "    dd %1\n"
+            "%endmacro\n"
+            "kernel_code:\n"
+            "    T_A 1\n"
+            "%macro T_B 0 ; comment\n"
+            "    dd 0\n"
+            "%endmacro\n"
+        )
+        out = encdiff.extract_macros(text)
+        self.assertIn("%macro T_A 1", out)
+        self.assertIn("%macro T_B 0", out)
+        self.assertNotIn("kernel_code", out)
+        self.assertNotIn("kernel_code:", out)
+        # %define lines are macro support and must be kept
+        text2 = "%define T_K (128 + (1))\n%macro T_C 0\n    dd T_K\n%endmacro\n"
+        self.assertIn("%define T_K", encdiff.extract_macros(text2))
+        # extracted text still parses to the same macro set
+        self.assertEqual(sorted(encdiff.parse_macros(out)), ["T_A", "T_B"])
+
+
 class ParseMacrosTest(unittest.TestCase):
     def setUp(self):
         self.macros = encdiff.parse_macros(FIXTURE_INC)
@@ -95,6 +131,19 @@ class ClassifyObjdumpTest(unittest.TestCase):
         # 'invalid' or '<unknown>' also mean absent
         g11b = _objdump_out(["<unknown>"])
         self.assertEqual(encdiff.classify_objdump(g12, g11b), "absent")
+
+    def test_partial_sequence(self):
+        # Composite macro: gfx11 decodes some instructions but not all
+        # (e.g. a DPP-reduction sequence containing s_wait_dscnt).
+        g12 = _objdump_out(["v_add_f32_dpp v1, v1, v1", "s_wait_dscnt 0x0"])
+        g11 = _objdump_out(["v_add_f32_dpp v1, v1, v1"], longs=1)
+        self.assertEqual(encdiff.classify_objdump(g12, g11), "partial")
+
+    def test_partial_not_for_single_instruction(self):
+        # A single-instruction macro that fails on gfx11 is absent, not partial.
+        g12 = _objdump_out(["s_barrier_signal -1"])
+        g11 = _objdump_out([], longs=1)
+        self.assertEqual(encdiff.classify_objdump(g12, g11), "absent")
 
 
 class WrapElfTest(unittest.TestCase):
