@@ -27,7 +27,20 @@ jobs:
     env:
       LLVM_OBJDUMP: /usr/bin/llvm-objdump
     steps:
+      # The bare ubuntu:26.04 image has no git. Without it actions/checkout
+      # falls back to a REST tarball (no .git), and tests that call git fail.
+      - name: Install git (before checkout)
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+
       - uses: actions/checkout@v4
+
+      # The container runs as root on a runner-owned workspace.
+      - name: Mark workspace safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Install toolchain (nasm, llvm, python3-yaml)
         run: |
