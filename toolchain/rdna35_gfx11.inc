@@ -40,19 +40,28 @@
 ;   special        gfx11/gfx12
 ;   vcc_lo         0x6A
 ;   vcc_hi         0x6B
-;   ttmpN          0x6C+N   (ttmp0..ttmp15; ttmp9=0x75 is workgroup_id_x)
+;   ttmpN          0x6C+N   (ttmp0..ttmp15; NOT system regs on gfx1151 -
+;                            see the workgroup_id_x note below)
 ;   null           0x7C
 ;   m0             0x7D
 ;   exec_lo        0x7E
 ;   exec_hi        0x7F
 ;
 ; Note: the "off" global-memory form below encodes saddr = 0x7C (S_NULL).
+;
+; --- workgroup_id_x on gfx1151 is s2, NOT ttmp9 -----------------------------
+; The gfx12 table above is WRONG for gfx11: ttmp9 (0x75) is a plain scratch
+; register here.  The compute processor places workgroup_id_x in USER SGPR
+; s2 at wave launch (measured on strix-2, clang -mcpu=gfx1151: every real
+; kernel opens `s_mov_b32 s3, s2` before zeroing s2; descriptor shows
+; .amdhsa_system_sgpr_workgroup_id_x 1, USER_SGPR 2, TGID_X_EN 1).
+; Reading ttmp9 for the group id made every workgroup compute group 0.
 ; ============================================================================
 
 %define S_VCC_LO        0x6A
 %define S_VCC_HI        0x6B
 %define S_TTMP0         0x6C            ; ttmpN = 0x6C + N  (N = 0..15)
-%define S_TTMP9         0x75            ; workgroup_id_x (as on gfx12)
+%define S_TTMP9         0x75            ; scratch on gfx1151 (NOT workgroup_id_x - that is s2)
 %define S_NULL          0x7C
 %define S_M0            0x7D
 %define S_EXEC_LO       0x7E

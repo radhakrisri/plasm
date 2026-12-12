@@ -249,6 +249,16 @@ have different NaN handling than gfx12's "NUM" variants — kernels relying on
 NUM semantics (101 `MAX_NUM` + 6 `MIN_NUM` invocations, mostly clamps in
 delta/attention paths) must either accept gfx11 semantics or clamp explicitly.
 
+**Encoding defect found and fixed in F4 (`cc80be3`).** The first gfx1151
+`R11_V_MIN/MAX_F32_E32` macros OR'd a constant `0x100` into the src0 field
+(mistaken for a gfx12-discriminator bit). llvm-mc gfx1151 shows src0 bit [8]
+is the **VGPR/SGPR selector** — VGPR src0 `v10` → `0x10A`, SGPR src0 `s22` →
+`0x016` — so the constant forced bare SGPR sources to be read as
+(uninitialized) VGPRs. The macros now pass src0 through with `& 0x1FF`
+(`R_VSRC(v)` for VGPRs, bare `n` for SGPRs). This silently corrupted the Q8_1
+clamp in `q8_1_inline_r11.inc` (`d` stayed right via `R_VSRC`; `s` and the
+i8 codes became CWSR garbage); the golden test now pins both operand forms.
+
 ### 4.9 WMMA — the big hardware design difference
 
 Verified with `llvm-mc -show-encoding` on both CPUs (legal operand shapes):
@@ -299,7 +309,7 @@ Identical on both (`s_endpgm` `0xBFB00000`, `s_sleep` `0xBFBF0083`-class).
 | RSRC1 SGPR field | 0 (128 SGPRs always allocated) | identical (reserved, must be 0 on GFX10–GFX12) | AMDGPUUsage "GRANULATED_WAVEFRONT_SGPR_COUNT" |
 | RSRC2 | `0x04 \| TGID_X_EN(0x80)` | gfx12 bit layout ≠ gfx10/11 layout; re-derive from gfx11 ISA doc (user-SGPR count bits sit at [5:1] on gfx10/11). Note: LLVM's own gfx1151 descriptor for a trivial kernel is also RSRC2=0x84, RSRC3=0x10 (S2, #5) — **confirm per kernel in S5** | AMDGPUUsage compute_pgm_rsrc2 tables |
 | RSRC3 | `0x10` (gfx12 INST_PREF_SIZE/GLG_EN layout) | gfx10–GFX11 RSRC3 has a different layout (pred levels etc.) — re-derive, likely 0 | AMDGPUUsage "compute_pgm_rsrc3 for GFX10-GFX11" vs "for GFX12" |
-| tgid_x source | `S_TTMP9` (gfx12 architected workgroup_id_x, `rsrc2_extra` 0x80) | gfx11 system-register map differs (gfx10/11 tgid regs are not TTMP9) — **open question for S5**; alternative: read tgid via user-SGPR dispatch ptr | LLVM SI system registers; AMDGPUUsage "Initial Kernel Execution State" |
+| tgid_x source | `S_TTMP9` (gfx12 architected workgroup_id_x, `rsrc2_extra` 0x80) | **RESOLVED (F4, measured on strix-2): workgroup_id_x is in `s2`** (first user SGPR), supplied by the CP at wave launch. clang `-mcpu=gfx1151` opens every real kernel with `s_mov_b32 s3, s2` before zeroing s2; descriptor shows `.amdhsa_system_sgpr_workgroup_id_x 1`, `USER_SGPR: 2`, `TGID_X_EN: 1`, RSRC2=0x84. It is **not** ttmp9 (ttmp9 is scratch on gfx11); reading ttmp9 made every workgroup compute group 0 (`k_rmsnorm`, fixed in `ba49a1e`). | clang -mcpu=gfx1151 on strix-2 (two structurally different kernels, same register); `tests/gfx1151/test_rmsnorm_parity.py` |
 | LDS granularity | `roundup(lds/(128*4))` = 512 B | identical (GFX7–GFX12) | AMDGPUUsage GRANULATED_LDS_SIZE |
 | kernarg segment | standard CodeObjectV3 | identical | AMDGPUUsage |
 
@@ -373,8 +383,11 @@ remaining gate is our own descriptor + PM4 dispatch path (S2, #5).
    `kernel_code_properties` 0x0408) actually execute as 32 lanes on strix-1?
    KFD reports wave size 32 and LLVM defaults gfx1151 to wave32, so this is
    expected to work; S2 (#5) confirms it end-to-end with our own PM4 path.
-2. gfx11 RSRC2 bit layout for TGID_X_EN / user-SGPR count, and where tgid_x lives
-   (gfx11 system regs vs dispatch-ptr user SGPRs).
+2. ~~gfx11 RSRC2 bit layout for TGID_X_EN / user-SGPR count, and where tgid_x lives
+   (gfx11 system regs vs dispatch-ptr user SGPRs).~~ **RESOLVED (F4, measured on
+   strix-2): RSRC2 = 0x84 (0x04 | TGID_X_EN 0x80), tgid_x = `s2`** (first user
+   SGPR, CP-supplied at wave launch; `.amdhsa_system_sgpr_workgroup_id_x 1`).
+   Not ttmp9. See §5.1 table.
 3. gfx1151 RSRC3 fields worth setting (prefetch, priority).
 4. LDS per CU and max LDS per workgroup on gfx1151 (not in KFD, no public doc
    found); WMMA iu8/iu4 throughput per SIMD.
