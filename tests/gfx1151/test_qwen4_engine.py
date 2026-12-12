@@ -250,8 +250,11 @@ class TestQwen4Tokenizer(unittest.TestCase):
                          ["hello", ",\u0120world", "!"])
         # E: whitespace run ending in newline(s)
         self.assertEqual(T.pretokenize("a \n\nb"), ["a", " \n\n", "b"])
-        # F/G: whitespace run before non-letter splits off all but last char
-        self.assertEqual(T.pretokenize("a  !"), ["a", " ", " ", "!"])
+        # F then D: the split-off run keeps all but its last space, and the
+        # trailing space joins '!' via D's optional-space prefix.  Measured
+        # against unicode_regex_split_custom_qwen35 (llama.cpp v1.1.1
+        # src/unicode.cpp) and the raw regex via python 'regex' — see E5.
+        self.assertEqual(T.pretokenize("a  !"), ["a", " ", " !"])
 
 
 if __name__ == "__main__":
