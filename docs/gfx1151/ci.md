@@ -31,7 +31,24 @@ Enable the pre-push hook once per clone (hooks live in `hooks/`, tracked):
 git config core.hooksPath hooks
 ```
 
-Every `git push` then runs `scripts/verify.sh` first.
+Every `git push` then runs the gate first — but the hook adapts to the
+machine (`scripts/ci/prepush.py`, unit-tested in `tests/infra/test_push_gate.py`):
+
+| Local toolchain | `PLASM_PREPUSH_REMOTE` | What the hook runs |
+|---|---|---|
+| `nasm` + `llvm-objdump` + `llvm-mc` all present (strix hosts, CI) | unset | the full `scripts/verify.sh`, as before |
+| any of them missing (e.g. the python3-only workstation) | unset | **lite**: `python3 -m unittest discover tests` + the workflow-YAML syntax check (`scripts/verify-lite.sh`), and a note that the full gate still runs in CI |
+| anything | set to a host alias, e.g. `strix-1` | the full gate **on that host**: `scripts/strix/run.sh <host> -- scripts/verify.sh` |
+
+So the hook never blocks a push on a toolchain-less workstation. To run the
+full gate from your pre-push on a Strix Halo host:
+
+```sh
+PLASM_PREPUSH_REMOTE=strix-1 git push
+```
+
+The toolchain probe checks `$PATH`, `$LLVM_OBJDUMP` and `/opt/rocm/llvm/bin`
+(same fallback order as `toolchain/rdna.py`).
 
 ### 2. Pre-submit: `.github/workflows/ci.yml`
 
