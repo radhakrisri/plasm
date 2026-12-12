@@ -14,6 +14,7 @@ Registry format (JSON):
           "dispatch_id": "ctx_...",            # required
           "worktree": "/abs/path/to/worktree", # required
           "start_time": 1700000000 | "ISO8601",# required
+          "experiment_log": "experiments/<task>.md",# per-task log (optional)
           "base_ref": "origin/gfx1151-integration",
           "remote_work_dirs": ["strix-1:~/work/ctx_..."],
           "last_turn": {"ended_at": <epoch|iso>, "outcome": "idle"
@@ -125,8 +126,11 @@ def git_last_commit(worktree):
         return None
 
 
-def experiment_log_path(worktree):
-    return os.path.join(worktree, "EXPERIMENTS.md")
+def experiment_log_path(worktree, rel=None):
+    """The worker's own log: experiments/<task>.md via the registry's
+    `experiment_log` field (parallel branches must not share one file);
+    falls back to the legacy root EXPERIMENTS.md."""
+    return os.path.join(worktree, rel or "EXPERIMENTS.md")
 
 
 # --------------------------------------------------------------------------
@@ -151,7 +155,8 @@ def evaluate(worker, now):
 
     # --- progress reference points -------------------------------------
     last_commit = git_last_commit(worktree)
-    exp_path = experiment_log_path(worktree) if worktree else None
+    exp_name = worker.get("experiment_log") or "EXPERIMENTS.md"
+    exp_path = experiment_log_path(worktree, worker.get("experiment_log")) if worktree else None
     exp_mtime = None
     if exp_path and os.path.exists(exp_path):
         exp_mtime = os.path.getmtime(exp_path)
@@ -175,13 +180,13 @@ def evaluate(worker, now):
     if worktree and os.path.isdir(worktree):
         if exp_mtime is None:
             action("experiment-log-missing",
-                   "No EXPERIMENTS.md in the worktree; create one "
-                   "(hypothesis -> command -> output -> conclusion).",
+                   "No %s in the worktree; create one "
+                   "(hypothesis -> command -> output -> conclusion)." % exp_name,
                    severity="warn")
         elif now - exp_mtime >= EXPERIMENT_STALE_AFTER:
             action("experiment-log-stale",
-                   "No new EXPERIMENTS.md entry for %d min; record what you "
-                   "are measuring." % ((now - exp_mtime) // 60),
+                   "No new %s entry for %d min; record what you "
+                   "are measuring." % (exp_name, (now - exp_mtime) // 60),
                    severity="warn")
 
     # --- stall handling --------------------------------------------------
