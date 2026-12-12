@@ -66,3 +66,23 @@ verified by running it (not by reasoning). Append; do not rewrite history.
   `HookEnvLeakTests` proves commands still answer from the temp repo when
   `GIT_DIR` points at a sentinel. This is the exact mechanism behind the
   `user.name=t` pollution the identity hook now blocks.
+
+## M0: post-merge red parity re-run on strix-1 (F3)
+
+- **Hypothesis:** after merging `origin/gfx1151-integration` (F0.6 guardrails
+  `15da29c`, GGUF u64 fix `c6952d4`) into `radhakrisri/f3-gemv-moe`, the
+  k_gemv_q8 parity test is still RED on strix-1 for the intended reason
+  (kernel blob missing), and the harness itself still builds.
+- **Command:** `git merge origin/gfx1151-integration` (merge commit
+  `16323c6`); rsync to strix-1:~/work/ctx_27463f60e962;
+  `make -C kernels/gfx1151/qwen4 all`; then
+  `PLASM_MODEL_DIR=/srv/plasm/models flock /srv/plasm/gpu.lock python3 -m
+  unittest tests.gfx1151.test_gemv_q8_parity -v` on strix-1.
+- **Output:** build OK (kfd.o + k_run). Test:
+  `AssertionError: k_gemv_q8.bin not built (.../build/k_gemv_q8.bin); run
+  make -C kernels/gfx1151/qwen4 kernels` — `Ran 0 tests ... FAILED
+  (errors=1)` (intentional loud RED, setUpClass).
+- **Conclusion:** integration merge is clean, harness builds and the TDD red
+  state survives the merge on real hardware. Next: write
+  kernels/gfx1151/qwen4/kernels/k_gemv_q8.asm per the settled resume-notes
+  design to drive it green.
