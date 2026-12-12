@@ -94,3 +94,122 @@ All GPU work under `flock /srv/plasm/gpu.lock`. Remote workdir:
   kernarg_size=40 / lds=1024 / vgprs=24 vs k_smoke's 12/0/2; (c) barrier
   flag path.  Next step: stub that mirrors k_smoke exactly (kernarg 12B,
   lds 0, vgprs 2) and widen one parameter at a time.
+
+## M2.2 — harness pipeline brought green end-to-end (b23313b)
+
+- **E1:** F2 smoke path PASSES on strix-2 (single/multi/long, kicks=1,1,6);
+  topo `node=1 gfx=110501 cu=40 waves=1280 cwsr=19185664`.
+- **E2:** the same `k_smoke.bin` through the parity harness REPRODUCED the
+  hang: `KRUN-GFX1151 FAIL stage=0000000000000006` (kfd_sync timeout) with
+  `rptr=0, wptr=70, sig=0, exp=1` -> fault is in the harness/dispatch path,
+  not the kernel body.
+- **Bug A (17cb364, negative result):** `r10` left as `MAP_SHARED` (=1)
+  after `kfd_init` made `pread64` read 1 byte shifted. Fixed; did NOT fix
+  the hang. Committed to keep the audit trail.
+- **E4-E7 (dbg runner, `kernels/gfx1151/qwen4/dbg/`, untracked):** fixed
+  `print_hex64` missing `pop r8` (SIGSEGV si_addr=0x403021); hit a ~3.5 GB
+  runaway dump of `3736353433323130` (LESSON: never redirect debug output
+  unbounded - always `timeout` + `head`); fixed `kfd_print_str` clobbering
+  `rsi` (contract: it clobbers rsi/rdx/rax/rcx, preserves only rdi).
+- **E7 ROOT CAUSE of the hang (Bug 2):** `C_KA_OFF` (0x30) and `C_KCODE_OFF`
+  (0x34) are ADJACENT u32s but were read with one 8-byte load -> VA
+  `0x40000000200`. Fixed with two 32-bit loads. LESSON: never load adjacent
+  u32 header fields as a qword.
+- **E8-E16:** dbg runner exits 0 (arena 0x1001700000, rptr=70, sig=1,
+  kicks=1); `h_smoke.py` then SIGSEGV'd in its report path. `ud2` probe
+  proved `print_u64` entry = 0x401000. **E16 ROOT CAUSE:** `mov rax, rbx`
+  at the top of `.start` re-seeded the dividend every iteration -> infinite
+  digit loop (the hard-bound `loop_count` .bss counter, capped, turned a
+  mysterious SIGSEGV at 0x403fff into an obvious diagnosis; LESSON: hard-
+  bound every debug loop and print its counter). Also: nasm refuses
+  `resq`/`resb` in `.rodata` (`-w+error=zeroing`) - scratch counters go in
+  `.bss`. objdump greps must use the SOURCE label (`.start:`), and
+  `clang -emit-llvm` output is bitcode -> `grep -a`.
+- **E17/E18:** clean rewrite of `print_u64`, removed the stray pre-loop
+  `dec r10` (was emitting NUL), full instrumentation strip. `k_run` prints
+  `KRUN TIME_NS=... NDSP=1 KRUN-GFX1151 PASS`, EXIT=0, byte-clean.
+- **Committed b23313b** (k_run u32 header loads + print_u64 digit loop).
+- **E19:** `h_smoke.py` fully green: `mismatches: [] count: 0`,
+  `timing: {'total_ns': 13997, 'ndisp': 1}`, EXIT=0.
+
+## M2.3 — workgroup_id_x lives in s2 on gfx1151, not S_TTMP9 (ba49a1e)
+
+- **E20:** parity tests RUN on strix-2 via stdlib unittest (pytest absent,
+  unnecessary): ssm single group ok; `test_real_hc_attn_norm_4_groups` FAIL
+  (rel err 1.0); `test_q8_epilogue_matches_f32_output` FAIL (0.0667 >
+  0.0253 at index 0). k_rmsnorm.bin = 1116 bytes.
+- **E21:** per-group diagnosis (`/tmp/diag4.py`): `nonzero per group:
+  [2048, 0, 0, 0]` - group-0 values bit-correct -> EVERY workgroup computed
+  group 0.
+- **E22:** traced to `S_TTMP9`: `toolchain/rdna35_gfx11.inc:43/54/55` claim
+  `S_TTMP9 0x75` is `workgroup_id_x`; that is a gfx12 fact. `docs/gfx1151/
+  isa-delta.md:302` had it flagged as an S5 open question.
+- **E23/E24 (LLVM ground truth, clang -mcpu=gfx1151):**
+  `.amdhsa_system_sgpr_workgroup_id_x 1`, `USER_SGPR: 2`, `TGID_X_EN: 1`;
+  BOTH structurally different real kernels open with `s_mov_b32 s3, s2`
+  before zeroing s2 -> the corrected workgroup-id register is **s2**, not
+  s12 (a narrow sed block extraction had suggested s12 - LESSON: verify
+  register claims over the whole file, never a sliced function block).
+- **E25-E29:** descriptor verified fine: `R11_KERNEL_DESC` RSRC2=0x84 matches
+  LLVM's gfx1151 descriptor; `R4_S_MOV_B32` encoding re-dumped;
+  `R11_S_LOAD_B256/B128/B64` do not touch s2 (kernel uses sbase=0 ->
+  s[0:1]).
+- **E27/E30 (fix + measurement):** deleted `R4_S_MOV_B32 2, S_TTMP9`; the CP
+  supplies workgroup_id_x in s2 at wave launch. k_rmsnorm.bin = 1112 bytes.
+  Parity: 2/3 green (4-groups and ssm-single ok), Q8 epilogue still red.
+  **Committed ba49a1e.**
+
+## M2.4 — Q8_1 epilogue: R11_V_MIN/MAX_F32_E32 src0 bit[8] (cc80be3)
+
+- **E31-E35:** gfx1201 original comparison: port structure matches
+  `WAVE32_QUANT_Q8_1 4, 2, 16, 9, 20`; `q8_1_inline.inc` vs `q8_1_inline_r11.inc`
+  diff shows only the documented gfx11 deltas (waitcnt, NUM->classic
+  min/max, gstore saddr form). No test anywhere covers the gfx1201 Q8_1
+  path -> the original was never hardware-verified; `toolchain/golden/`
+  empty.
+- **E36/E37 (byte-level dump, `/tmp/q8diag*.py`):** per 40-byte block
+  [f32 d, f32 s, i8 qs[32]]: **d is EXACT in all 4 blocks**; **s is garbage
+  AND nondeterministic run-to-run** (block0 -3.26e+34 then -3.95e+34 vs
+  s_exp 6.51); **qs mostly 0/-1** with 4-9 of 32 lanes correct. Packing
+  theories A (`qs[4m+j]=q[m+j]`) and B both falsified as output explanations
+  (0-2/32 and 4-9/32). Nondeterminism of s => uninitialized/sync bug, not
+  an encoding slip in the deterministic path.
+- **E38-E42 (encoding audit):** dumped every macro invoked by the Q8 path
+  verbatim from both .inc files. Conventions confirmed: `R_IMM(n)=128+n`
+  inline int const, `R_NEG(n)=192+n`, `R_VSRC(v)=256+v` VGPR; **bare number
+  in a VOP3 src0 field = SGPR** (hardware-proven by k_rmsnorm's f32 loop
+  `R4_V_CMP_GT_U32_E32 10, 2` = dim(s10) > elem(v2)); vsrc1 (bits[16:9])
+  bare = VGPR. Packing math re-verified (shift by 4 -> byte offset
+  (4k+j)*4). `R4_WAVE32_SUM_F32` (llvm-mc-verified) matches the macro's
+  butterfly structure - bpermute/waitcnt ordering NOT the bug.
+- **E43 (llvm-mc ground truth, the smoking gun):**
+  `v_max_f32_e32 v1, v10, v3` -> src0 field 0x10A (bit8=1 -> VGPR);
+  `v_min_f32_e32 v12, s22, v12` -> src0 field 0x016 (bit8=0 -> SGPR).
+  **src0 bit[8] is the VGPR/SGPR selector.** The macro OR'd a constant
+  `0x100` into src0 (comment claimed a "constant bit" distinguishing gfx12
+  NUM encodings - false; the opcode 0x0F/0x10 vs 0x15/0x16 already
+distinguishes them).
+- **E44 (root cause + fix):** the Q8 clamp `R11_V_MIN/MAX_F32_E32 (v_t3),
+  (s_t2/s_t3), (v_t3)` (min/max vs +/-127.0f in SGPRs) therefore read
+  **uninitialized v22/v23** instead of s22/s23: d stayed right (amax
+  butterfly passes R_VSRC, bit8 already set), s=d*sum(q) and qs became CWSR
+  garbage - exactly the measured nondeterministic s + sparse qs. Fix: pass
+  src0 through with `& 0x1FF`, drop the forced bit. Golden test updated:
+  VGPR cases now use R_VSRC(...), plus NEW SGPR-src0 cases pinning the
+  clamp pattern (the old cases passed only because the bug made bare numbers
+  match VGPR references - that is why the suite never caught it).
+- **measured (strix-2, flock+timeout):** `test_rdna35_encodings` 16/16 OK;
+  `test_rmsnorm_parity` **3/3 OK** (`Ran 3 tests in 0.198s`), k_rmsnorm.bin
+  1112 bytes. **M2 GREEN.** Committed cc80be3.
+
+### Process lessons (this session)
+
+- Measure, don't reason: every split above came from a run on strix-2, not
+  from reading code.
+- Always dump and verify actual macro encodings (grep BOTH .inc files);
+  never assume from a name.
+- Nondeterministic output field => uninitialized read / sync bug.
+- Hard-bound debug loops; cap all output; scratch counters in .bss.
+- Golden tests can pin bugs when the test author's mental model of the
+  operand convention matches the bug; cross-check conventions against
+  llvm-mc AND a second hardware-proven kernel.
