@@ -105,7 +105,7 @@ ssh strix-1 'cd ~/work/<dispatch-id> && \
     python3 -m unittest tests.dflash2.test_cpu_drafter_parity -v'
 ```
 
-Full experiment log with red→green evidence: [`EXPERIMENTS.md`](../../EXPERIMENTS.md)
+Full experiment log with red→green evidence: [`experiments/f6a.md`](../../experiments/f6a.md)
 (E1–E5).
 
 ## Open problems / follow-ups
