@@ -40,6 +40,11 @@ step "kernels/gfx1151 verify" make -C kernels/gfx1151 verify
 # 3. qwen4 kernels + KFD binary.
 step "qwen4 verify" make -C kernels/gfx1201/qwen4 -j verify
 
+# 3b. F4-host M4 (issue #10): gfx1151 qwen4 dispatch-graph stub.  Offline
+#     build + static verify of k_touch.bin and stub_runner only; the GPU run
+#     (stub_runner against the 1157-site graph) is in the gpu job.
+step "qwen4 gfx1151 stub verify" make -C kernels/gfx1151/qwen4 -j verify
+
 # 4. dflash2 end-to-end (GPU + CPU builds).
 step "qwen4-dflash2 verify" make -C kernels/gfx1201/qwen4-dflash2 -f Makefile_e2e -j all cpu verify
 
