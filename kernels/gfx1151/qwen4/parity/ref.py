@@ -140,3 +140,31 @@ def max_rel_err(got, want):
         if e > worst:
             worst = e
     return worst
+
+
+# ---------------------------------------------------------------------------
+# Grouped RMSNorm (CPU mirror of the k_hc_norm / k_rmsnorm contract)
+# ---------------------------------------------------------------------------
+
+def ref_grouped_rmsnorm(x, w, dim, eps, n_groups):
+    """out[g*dim+i] = x[g*dim+i] * rsq(sum_j x[g*dim+j]^2 / dim + eps) * w[...]
+
+    Mirrors the gfx1201 k_hc_norm kernel contract ported to gfx1151
+    (k_rmsnorm): each workgroup (group g) normalizes the `dim` contiguous
+    elements of x at g*dim; the norm weight slice for group g starts at
+    (g & 3) * dim (4 weight sets, as in Qwen4 hyper-connection norms).
+    Accumulates in f64; x and w are lists of floats of length
+    n_groups*dim and (g_max&3)*dim+dim respectively.
+    """
+    import math
+    if len(x) < n_groups * dim:
+        raise ValueError("x too short")
+    out = []
+    for g in range(n_groups):
+        xs = x[g * dim:(g + 1) * dim]
+        mean_sq = sum(v * v for v in xs) / dim
+        scale = 1.0 / math.sqrt(mean_sq + eps)
+        wbase = (g & 3) * dim
+        ws = w[wbase:wbase + dim]
+        out.extend(xs[i] * scale * ws[i] for i in range(dim))
+    return out
