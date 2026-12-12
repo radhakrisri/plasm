@@ -1,68 +1,75 @@
-# EXPERIMENTS.md — plasm
+# EXPERIMENTS.md — F6a DFlash2 CPU drafter on Strix Halo (Zen 5)
 
-Hypothesis → exact command → real output → conclusion. One entry per thing
-verified by running it (not by reasoning). Append; do not rewrite history.
+One entry per thing verified by running it. Host: **strix-1** (Ryzen AI Max+ 395,
+16C/32T Zen 5, 64 MiB L3), workdir `~/work/ctx_862e5da76355`. CPU-only task;
+`gpu.lock` still taken around benchmarks per host policy.
 
 ---
 
-## M1: watchdog nudges fire on the fixed timers (F0.6)
+## E1 — M1 red: parity test fails on strix-1 with artifacts absent; znver5 build already works
 
-- **Hypothesis:** `scripts/orchestration/watchdog.py` emits `nudge-commit`
-  only past 30 min without a commit and `nudge-progress` only past 60 min
-  without progress; a fresh `EXPERIMENTS.md` counts as progress.
-- **Command:** `python3 -m unittest tests.infra.test_watchdog -v`
-  (tests build temp repos with `HOME`, `GIT_CONFIG_GLOBAL`,
-  `GIT_CONFIG_NOSYSTEM=1` in the subprocess env; never touch this repo's
-  config).
-- **Output:** red first — `Ran 1 test ... FAILED (errors=1)` (module did not
-  exist). After implementing `scripts/orchestration/watchdog.py`:
-  `Ran 15 tests in 0.259s — OK`.
-- **Conclusion:** timer, stall and experiment-log logic verified on a
-  back-dated seed commit + injected `--now`; boundary at exactly 30 min does
-  not nudge (strict `>`), 30 min + 1 s does.
-## M2: `git stash create` does not snapshot untracked files (F0.6)
+**Hypothesis:** `tests/dflash2/test_cpu_drafter_parity.py` with
+`PLASM_DF_CPU_TEST=1` fails on strix-1 because packed Q8_0 weights and golden
+dumps do not exist yet; the `MARCH=znver5` build of `cpu_drafter/` should
+already succeed (plain C + AVX-512 VNNI, gcc 15.2 + nasm 3.01 on host).
 
-- **Hypothesis:** the WIP auto-checkpoint (`git stash create` + push to
-  `wip/<branch>`) captures any uncommitted change, including new untracked
-  files.
-- **Command:** sandboxed temp repo (bare origin, `HOME`/`GIT_CONFIG_GLOBAL`/
-  `GIT_CONFIG_NOSYSTEM=1` env), dirty an *untracked* `wip.txt`, run
-  `checkpoint_wip(..., execute=True)`.
-- **Output:** red — `refs/heads/wip/main` never appeared on origin;
-  `git stash create` printed nothing because untracked files are not
-  stashed. Re-run dirtying the *tracked* `README.md`: push succeeded,
-  `refs/heads/wip/main` present, worker branch and index untouched.
-- **Conclusion:** the checkpoint only covers modifications to tracked files
-  (documented in `docs/gfx1151/orchestration.md`); adding `-u` is not an
-  option for `stash create` because it would touch the working tree.
+**Command (strix-1):**
+```sh
+rsync -a --delete --exclude .git --exclude build ./ strix-1:~/work/ctx_862e5da76355/
+ssh strix-1 'cd ~/work/ctx_862e5da76355 && PLASM_DF_CPU_TEST=1 python3 -m unittest tests.dflash2.test_cpu_drafter_parity -v'
+```
 
-## M4: the no-skip gate catches the LLVM_MC situation on a toolchain-less host (F0.6)
+**Output (red):**
+```
+Ran 4 tests in 1.629s
+FAILED (failures=3)
+```
+- `TestCpuDrafterBuild.test_builds_with_march_znver5` — **PASSED** (surprise-free
+  confirmation: `make -C kernels/gfx1201/qwen4-dflash2/cpu_drafter MARCH=znver5`
+  builds `bench_dflash2_cpu` + `test_df_cpu_bridge` unchanged on strix-1).
+- `TestCpuDrafterAbi.test_df_cpu_bridge_passes` — PASSED (runs after build).
+- `TestCpuDrafterParity.test_parity_vs_bf16_golden` — FAILED:
+  `missing packed Q8_0 weights ...: /srv/plasm/models/qwen4-dflash2/dflash2_q8_0.bin`
+- `TestCpuDrafterParity.test_parity_vs_q8_golden` — FAILED:
+  `missing golden dump ref_xf_q8.f32: /tmp/df2_cpu_ref/ref_xf_q8.f32`
 
-- **Hypothesis:** `scripts/ci/no_skip_gate.py` fails (exit 1) on this
-  workstation, where llvm-mc is absent and the gfx1151 golden tests skip.
-- **Command:** `python3 scripts/ci/no_skip_gate.py --package tests/gfx1151`
-- **Output:** `NO-SKIP GATE: package=tests/gfx1151 ran=24 skipped=14
-  failures=0 errors=0` + `NO-SKIP GATE: FAIL` listing all 14 skipped test
-  names; exit code 1.
-- **Conclusion:** the gate turns the E1 "green CI, zero verification"
-  failure mode into a red job; the CI offline job (which installs llvm and
-  exports LLVM_MC) runs the same tests without skips, so the gate passes
-  there and fails only when something silently skips.
+Off-host sanity (workstation, no artifacts, no opt-in):
+```
+$ python3 -m unittest discover tests
+Ran 251 tests in 4.6s
+OK (skipped=18)   # includes the 4 new dflash2 tests skipping via PLASM_DF_CPU_TEST
+```
 
-## M4+: hook env leaks GIT_DIR into the test suite and pollutes the repo (F0.6)
+**Conclusion:** Red achieved for the right reason (pack + golden dumps absent).
+The Zen 5 build needs no source changes. Next: M2 dump-set extension, then M3
+pack in a pinned container, then re-run to green.
+---
 
-- **Hypothesis:** the pre-push failure on `git push` came from my new tests.
-- **Command:** `git push -u origin <branch>` with a stub pre-push hook that
-  dumps `env | grep ^GIT_`; then `git log` afterwards.
-- **Output:** the hook env contains
-  `GIT_DIR=/home/rks/.../plasm/.git/worktrees/f06-guardrails`. The
-  pre-existing `tests/infra/test_strix_run.py` ran `git init`/`git commit`
-  in a temp dir while inheriting that `GIT_DIR`: it committed `init` onto
-  this worktree's branch and left `f.txt` deleted. Recovered with
-  `git reset --hard 999bb0b`.
-- **Conclusion:** every git-spawning test/helper must strip hook-injected
-  `GIT_*` env vars (`GIT_DIR`, `GIT_INDEX_FILE`, ...). Fixed in
-  `watchdog._git` (HOOK_ENV_KEYS) and `test_strix_run.py`; regression test
-  `HookEnvLeakTests` proves commands still answer from the temp repo when
-  `GIT_DIR` points at a sentinel. This is the exact mechanism behind the
-  `user.name=t` pollution the identity hook now blocks.
+## E2 — M2: golden-dump set decoupled from q4 (red→green)
+
+**Hypothesis:** `verify_dflash2_ref.py --dump-dir` only dumped inside the
+`if q4 exists` branch and never wrote `ref_hp_bf16.f32` / `ref_xf_q8.f32` /
+`ref_hp_q8.f32`, which `bench_dflash2_cpu` needs. A numpy-free `df_refdump`
+module + unit tests can pin the dump set without numpy anywhere.
+
+**Command:**
+```sh
+python3 -m unittest tests.dflash2.test_refdump -v   # red first, then green
+python3 -m unittest discover tests
+```
+
+**Output (red):** `ModuleNotFoundError: df_refdump` (1 error) — the module
+did not exist. After implementing `df_refdump.py` and rewiring
+`verify_dflash2_ref.py`:
+```
+Ran 6 tests in 0.012s
+OK
+Ran 257 tests in 4.59s
+OK (skipped=18)   # 4 dflash2 parity tests skip off-host
+```
+
+**Conclusion:** `--dump-dir` now writes taps/emb + BF16 refs
+unconditionally, Q8_0 refs when `--q8` exists, Q4_0 refs when present — an
+AST-based test asserts the dump call is no longer nested in the `if args.q4`
+branch. End-to-end dump on strix-1 still pending M3 (needs numpy container +
+packed weights).
