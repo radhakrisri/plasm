@@ -30,3 +30,44 @@ not exist yet.
 **Conclusion:** test harness imports the (not-yet-existing) engine package
 and fails for the right reason. Implementation next; green output appended
 below once it passes.
+
+**Output (green, after `engine/placement.py` landed):**
+
+    $ python3 -m unittest tests.gfx1151.test_qwen4_engine -v
+    ...
+    Ran 4 tests in 0.002s
+    OK
+
+**Conclusion:** placement plan gives every tensor a 256-B-aligned,
+non-overlapping GTT offset; arena total == summed aligned tensor bytes;
+stable shard/tensor order; per-tensor sizes exactly the GGUF bytes.
+
+---
+
+## E2 — M1 on the real UD-Q4_K_M shards (strix-2)
+
+**Hypothesis:** the offline placement rules hold on the real model: both
+shards parse (u64 dims), every tensor fits inside its own shard file, and
+the arena covers all 912 tensors.
+
+**Command (strix-2, no GPU touched — parse only):**
+
+    rsync -a --delete --exclude .git --exclude build ./ strix-2:~/work/ctx_6a1352896335/
+    ssh strix-2 'cd ~/work/ctx_6a1352896335 && PLASM_MODEL_DIR=/srv/plasm/models python3 - <<EOF ...'
+    # plan_placement(m.shards); assert alignment, sum(nbytes)==raw, tensors fit shards
+
+**Output:**
+
+    shards: 2 tensors: 912
+    PlacementPlan(tensors=912, total=35173587968 bytes (32.76 GiB), align=256)
+    raw tensor bytes: 35173580288 (32.758 GiB)
+    PLACEMENT PLAN OK on real shards
+    all tensors fit inside their shards
+
+Type histogram cross-check vs `ls -l` (23,664,328,800 + 11,520,258,240 B on
+disk = 32.77 GiB incl. header/KV/vocab): IQ4_NL 10.72 GiB (the single PLE
+table, shard 2), Q5_K 9.12 GiB, Q4_K 6.75 GiB, Q8_0 2.24 GiB, IQ4_XS
+2.13 GiB, Q6_K 1.64 GiB, rest < 0.1 GiB each.
+
+**Conclusion:** M1 done. The GTT arena for all weights is 32.76 GiB — fits
+strix-2's 122 GiB RAM; GTT (not VRAM) confirmed as the only option.
