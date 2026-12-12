@@ -1,0 +1,8 @@
+# Repo-owner identities allowed to author/commit in this repository.
+# One email per line; '#' starts a comment. Used by hooks/pre-commit via
+# scripts/ci/check_git_identity.py. Override with PLASM_GIT_ALLOWED_EMAILS.
+#
+# PUBLIC repo: only GitHub noreply identities belong here. Personal commit
+# emails go in the untracked per-clone file <git-common-dir>/info/allowed_emails
+# (e.g. .git/info/allowed_emails), which is read in addition to this one.
+125212515+radhakrisri@users.noreply.github.com
