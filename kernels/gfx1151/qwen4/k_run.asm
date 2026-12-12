@@ -96,24 +96,23 @@ print_u64:
     mov rbx, rsi
     lea r10, [num_buf+31]
     mov byte [r10], 10          ; newline at the end (digits go before it)
-    dec r10                     ; r10 = write cursor
-.start:
-    mov rax, rbx
-    xor rdx, rdx
-    mov r11, 10
-    div r11                     ; rax = quotient, rdx = digit
+    mov rax, rbx                ; seed the dividend ONCE; the quotient must
+.start:                         ; carry across iterations (reloading rax from
+    xor rdx, rdx                ; rbx here would divide the original value
+    mov r11, 10                 ; forever for multi-digit inputs)
+    div r11                     ; rax = rax/10, rdx = digit
     add dl, '0'
-    dec r10
+    dec r10                     ; first digit lands at num_buf+30
     mov [r10], dl
     test rax, rax
     jnz .start
     ; label first
     call kfd_print_str          ; rdi = label (untouched)
-    ; digits: one char at a time via SYS_write
+    ; digits, then the trailing newline
 .digits:
     lea rcx, [num_buf+31]
     cmp r10, rcx
-    jae .done
+    ja .done
     mov eax, SYS_write
     mov edi, 1
     mov rsi, r10
@@ -286,9 +285,11 @@ _start:
     cmp r15d, dword [ndisp_cnt]
     jae .disp_done
     lea rdi, [rbx]
-    add rdi, [hdr_buf+C_KCODE_OFF]   ; kernel descriptor VA
-    mov rsi, rbx
-    add rsi, [hdr_buf+C_KA_OFF]      ; kernarg VA
+    mov eax, [hdr_buf+C_KCODE_OFF]  ; 32-bit load: C_KA_OFF and C_KCODE_OFF
+    add rdi, rax                    ; are adjacent u32s - an 8-byte load here
+    mov rsi, rbx                    ; computes ka_off | (kernel_off<<32), a
+    mov eax, [hdr_buf+C_KA_OFF]     ; bogus VA the CP faults on (hang, not
+    add rsi, rax                    ; segv: only the CP dereferences it)
     mov edx, [grid_x]
     mov ecx, [block_x]
     mov r8d, [lds_bytes]
