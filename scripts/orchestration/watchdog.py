@@ -93,9 +93,18 @@ def parse_time(value):
     return datetime.fromisoformat(text).timestamp()
 
 
+# git sets these in hook environments (pre-push/pre-commit); if they leak
+# into a subprocess, git commands run against the CALLER's repo, not the
+# temp repo — which is how a worker once polluted the shared config with
+# user.name=t. Always strip them before spawning git.
+HOOK_ENV_KEYS = ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_PREFIX",
+                 "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                 "GIT_CONFIG_PARAMETERS", "GIT_NAMESPACE")
+
+
 def _git(args, cwd):
     """Read-only git call, isolated from system/global config."""
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items() if k not in HOOK_ENV_KEYS}
     env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_SYSTEM": os.devnull,
                 "GIT_CONFIG_GLOBAL": os.devnull})
     proc = subprocess.run(["git", "-C", cwd] + args, env=env,

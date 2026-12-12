@@ -48,3 +48,21 @@ verified by running it (not by reasoning). Append; do not rewrite history.
   failure mode into a red job; the CI offline job (which installs llvm and
   exports LLVM_MC) runs the same tests without skips, so the gate passes
   there and fails only when something silently skips.
+
+## M4+: hook env leaks GIT_DIR into the test suite and pollutes the repo (F0.6)
+
+- **Hypothesis:** the pre-push failure on `git push` came from my new tests.
+- **Command:** `git push -u origin <branch>` with a stub pre-push hook that
+  dumps `env | grep ^GIT_`; then `git log` afterwards.
+- **Output:** the hook env contains
+  `GIT_DIR=/home/rks/.../plasm/.git/worktrees/f06-guardrails`. The
+  pre-existing `tests/infra/test_strix_run.py` ran `git init`/`git commit`
+  in a temp dir while inheriting that `GIT_DIR`: it committed `init` onto
+  this worktree's branch and left `f.txt` deleted. Recovered with
+  `git reset --hard 999bb0b`.
+- **Conclusion:** every git-spawning test/helper must strip hook-injected
+  `GIT_*` env vars (`GIT_DIR`, `GIT_INDEX_FILE`, ...). Fixed in
+  `watchdog._git` (HOOK_ENV_KEYS) and `test_strix_run.py`; regression test
+  `HookEnvLeakTests` proves commands still answer from the temp repo when
+  `GIT_DIR` points at a sentinel. This is the exact mechanism behind the
+  `user.name=t` pollution the identity hook now blocks.

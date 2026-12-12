@@ -402,6 +402,25 @@ class WipCheckpointTests(SandboxRepoMixin, unittest.TestCase):
         self.assertTrue(os.path.exists(path))
 
 
+class HookEnvLeakTests(SandboxRepoMixin, unittest.TestCase):
+    """When the suite runs inside a git hook, git injects GIT_DIR & co. into
+    the environment. Commands must still run against the temp repo, never
+    the caller's (that leak polluted the shared config with user.name=t)."""
+
+    def test_git_dir_leak_does_not_redirect_commands(self):
+        repo, _env = self.make_repo()
+        old = os.environ.get("GIT_DIR")
+        os.environ["GIT_DIR"] = "/nonexistent/sentinel/.git"
+        try:
+            ts = watchdog.git_last_commit(repo)
+        finally:
+            if old is None:
+                os.environ.pop("GIT_DIR", None)
+            else:
+                os.environ["GIT_DIR"] = old
+        self.assertIsNotNone(ts)  # answered from the temp repo, not the sentinel
+
+
 class CliDryRunTests(SandboxRepoMixin, unittest.TestCase):
     """CLI: emits a JSON action list; dry-run by default (no side effects)."""
 
