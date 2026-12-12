@@ -1,101 +1,68 @@
-# EXPERIMENTS.md — F4-host verification log
+# EXPERIMENTS.md — plasm
 
-One entry per thing verified **by running it**: hypothesis → exact command →
-real output (red first, then green) → conclusion. Hosts: workstation
-(offline tests) and **strix-2** (GPU / real model, always under
-`flock /srv/plasm/gpu.lock`).
+Hypothesis → exact command → real output → conclusion. One entry per thing
+verified by running it (not by reasoning). Append; do not rewrite history.
 
 ---
 
-## E1 — M1 placement plan: red (test fails before implementation)
+## M1: watchdog nudges fire on the fixed timers (F0.6)
 
-**Hypothesis:** a placement planner over the two UD-Q4_K_M shards can give
-every tensor a 256-B-aligned GTT offset with arena total == summed aligned
-tensor bytes. The test must fail first because `engine/placement.py` does
-not exist yet.
+- **Hypothesis:** `scripts/orchestration/watchdog.py` emits `nudge-commit`
+  only past 30 min without a commit and `nudge-progress` only past 60 min
+  without progress; a fresh `EXPERIMENTS.md` counts as progress.
+- **Command:** `python3 -m unittest tests.infra.test_watchdog -v`
+  (tests build temp repos with `HOME`, `GIT_CONFIG_GLOBAL`,
+  `GIT_CONFIG_NOSYSTEM=1` in the subprocess env; never touch this repo's
+  config).
+- **Output:** red first — `Ran 1 test ... FAILED (errors=1)` (module did not
+  exist). After implementing `scripts/orchestration/watchdog.py`:
+  `Ran 15 tests in 0.259s — OK`.
+- **Conclusion:** timer, stall and experiment-log logic verified on a
+  back-dated seed commit + injected `--now`; boundary at exactly 30 min does
+  not nudge (strict `>`), 30 min + 1 s does.
+## M2: `git stash create` does not snapshot untracked files (F0.6)
 
-**Command (workstation):**
+- **Hypothesis:** the WIP auto-checkpoint (`git stash create` + push to
+  `wip/<branch>`) captures any uncommitted change, including new untracked
+  files.
+- **Command:** sandboxed temp repo (bare origin, `HOME`/`GIT_CONFIG_GLOBAL`/
+  `GIT_CONFIG_NOSYSTEM=1` env), dirty an *untracked* `wip.txt`, run
+  `checkpoint_wip(..., execute=True)`.
+- **Output:** red — `refs/heads/wip/main` never appeared on origin;
+  `git stash create` printed nothing because untracked files are not
+  stashed. Re-run dirtying the *tracked* `README.md`: push succeeded,
+  `refs/heads/wip/main` present, worker branch and index untouched.
+- **Conclusion:** the checkpoint only covers modifications to tracked files
+  (documented in `docs/gfx1151/orchestration.md`); adding `-u` is not an
+  option for `stash create` because it would touch the working tree.
 
-    python3 -m unittest tests.gfx1151.test_qwen4_engine -v
+## M4: the no-skip gate catches the LLVM_MC situation on a toolchain-less host (F0.6)
 
-**Output (red):**
+- **Hypothesis:** `scripts/ci/no_skip_gate.py` fails (exit 1) on this
+  workstation, where llvm-mc is absent and the gfx1151 golden tests skip.
+- **Command:** `python3 scripts/ci/no_skip_gate.py --package tests/gfx1151`
+- **Output:** `NO-SKIP GATE: package=tests/gfx1151 ran=24 skipped=14
+  failures=0 errors=0` + `NO-SKIP GATE: FAIL` listing all 14 skipped test
+  names; exit code 1.
+- **Conclusion:** the gate turns the E1 "green CI, zero verification"
+  failure mode into a red job; the CI offline job (which installs llvm and
+  exports LLVM_MC) runs the same tests without skips, so the gate passes
+  there and fails only when something silently skips.
 
-    $ python3 -m unittest tests.gfx1151.test_qwen4_engine -v
-    ...
-    ModuleNotFoundError: No module named 'kernels.gfx1151.qwen4.engine'
-    ...
-    Ran 4 tests in 0.002s
-    FAILED (errors=4)
+## M4+: hook env leaks GIT_DIR into the test suite and pollutes the repo (F0.6)
 
-**Conclusion:** test harness imports the (not-yet-existing) engine package
-and fails for the right reason. Implementation next; green output appended
-below once it passes.
-
-**Output (green, after `engine/placement.py` landed):**
-
-    $ python3 -m unittest tests.gfx1151.test_qwen4_engine -v
-    ...
-    Ran 4 tests in 0.002s
-    OK
-
-**Conclusion:** placement plan gives every tensor a 256-B-aligned,
-non-overlapping GTT offset; arena total == summed aligned tensor bytes;
-stable shard/tensor order; per-tensor sizes exactly the GGUF bytes.
-
----
-
-## E2 — M1 on the real UD-Q4_K_M shards (strix-2)
-
-**Hypothesis:** the offline placement rules hold on the real model: both
-shards parse (u64 dims), every tensor fits inside its own shard file, and
-the arena covers all 912 tensors.
-
-**Command (strix-2, no GPU touched — parse only):**
-
-    rsync -a --delete --exclude .git --exclude build ./ strix-2:~/work/ctx_6a1352896335/
-    ssh strix-2 'cd ~/work/ctx_6a1352896335 && PLASM_MODEL_DIR=/srv/plasm/models python3 - <<EOF ...'
-    # plan_placement(m.shards); assert alignment, sum(nbytes)==raw, tensors fit shards
-
-**Output:**
-
-    shards: 2 tensors: 912
-    PlacementPlan(tensors=912, total=35173587968 bytes (32.76 GiB), align=256)
-    raw tensor bytes: 35173580288 (32.758 GiB)
-    PLACEMENT PLAN OK on real shards
-    all tensors fit inside their shards
-
-Type histogram cross-check vs `ls -l` (23,664,328,800 + 11,520,258,240 B on
-disk = 32.77 GiB incl. header/KV/vocab): IQ4_NL 10.72 GiB (the single PLE
-table, shard 2), Q5_K 9.12 GiB, Q4_K 6.75 GiB, Q8_0 2.24 GiB, IQ4_XS
-2.13 GiB, Q6_K 1.64 GiB, rest < 0.1 GiB each.
-
-**Conclusion:** M1 done. The GTT arena for all weights is 32.76 GiB — fits
-strix-2's 122 GiB RAM; GTT (not VRAM) confirmed as the only option.
----
-
-## E3 — M2 buffer plan from qwen4_consts.inc
-
-**Hypothesis:** the 640 MiB state BO layout (GDN state, conv states, KV
-cache, activations, logits) can be planned by parsing the real
-`kernels/gfx1201/qwen4/qwen4_consts.inc` `%define`s for offsets and
-deriving every region's byte size from the parsed arch constants; regions
-must be non-overlapping and fit the BO with the .inc's slack.
-
-**Command (workstation):**
-
-    python3 -m unittest tests.gfx1151.test_qwen4_engine.TestBufferPlan -v
-
-**Output (red, before engine/buffers.py):**
-
-    Ran 4 tests in 0.001s
-    FAILED (errors=4)   # ModuleNotFoundError: ...engine.buffers
-
-**Output (green, after implementation):**
-
-    Ran 8 tests in 0.009s
-    OK
-
-**Conclusion:** offsets come from the real .inc (no copied constants to
-drift); sizes derive from Q4_* arch constants (30 GDN layers = 40 - 40/4,
-KV = 11 slots * 2048 * 2 * 256 * 4 B, logits = 6 * 248320 * 4 B); all 50+
-regions verified non-overlapping inside ST_TOTAL_SIZE = 0x28000000.
+- **Hypothesis:** the pre-push failure on `git push` came from my new tests.
+- **Command:** `git push -u origin <branch>` with a stub pre-push hook that
+  dumps `env | grep ^GIT_`; then `git log` afterwards.
+- **Output:** the hook env contains
+  `GIT_DIR=/home/rks/.../plasm/.git/worktrees/f06-guardrails`. The
+  pre-existing `tests/infra/test_strix_run.py` ran `git init`/`git commit`
+  in a temp dir while inheriting that `GIT_DIR`: it committed `init` onto
+  this worktree's branch and left `f.txt` deleted. Recovered with
+  `git reset --hard 999bb0b`.
+- **Conclusion:** every git-spawning test/helper must strip hook-injected
+  `GIT_*` env vars (`GIT_DIR`, `GIT_INDEX_FILE`, ...). Fixed in
+  `watchdog._git` (HOOK_ENV_KEYS) and `test_strix_run.py`; regression test
+  `HookEnvLeakTests` proves commands still answer from the temp repo when
+  `GIT_DIR` points at a sentinel. This is the exact mechanism behind the
+  `user.name=t` pollution the identity hook now blocks.

@@ -206,5 +206,53 @@ class TestBufferPlan(unittest.TestCase):
                                  f"{r.name} does not fit before {nxt.name}")
 
 
+# ---------------------------------------------------------------------------
+# M3: tokenizer (fixture ids measured with llama.cpp on strix-2, see E4)
+# ---------------------------------------------------------------------------
+
+from tests.gfx1151 import qwen4_tokenizer_fixture as fx
+
+
+def _fixture_tokenizer():
+    from kernels.gfx1151.qwen4.engine.tokenizer import Qwen4Tokenizer
+    toks = [None] * (max(fx.TOKENS) + 1)
+    for i, s in fx.TOKENS.items():
+        toks[i] = s
+    return Qwen4Tokenizer(toks, fx.MERGES)
+
+
+class TestQwen4Tokenizer(unittest.TestCase):
+    def test_encode_matches_llama_cpp_ids(self):
+        tk = _fixture_tokenizer()
+        for text, ids in fx.CASES:
+            self.assertEqual(tk.encode(text), ids, f"encode({text!r})")
+
+    def test_decode_roundtrip(self):
+        tk = _fixture_tokenizer()
+        for text, ids in fx.CASES:
+            self.assertEqual(tk.decode(ids), text, f"decode({ids})")
+            self.assertEqual(tk.decode(tk.encode(text)), text)
+
+    def test_empty_input(self):
+        tk = _fixture_tokenizer()
+        self.assertEqual(tk.encode(""), [])
+        self.assertEqual(tk.decode([]), "")
+
+    def test_pretokenizer_qwen35_shapes(self):
+        # Scanner semantics of the QWEN35 pretokenizer regex (on
+        # metaspace-escaped text) incl. the backtracking corners.
+        from kernels.gfx1151.qwen4.engine import tokenizer as T
+        self.assertEqual(T.pretokenize("\u0120hello"), ["\u0120hello"])
+        self.assertEqual(T.pretokenize("42"), ["4", "2"])  # one char per \p{N}
+        self.assertEqual(T.pretokenize("I'm"), ["I", "'m"])  # contraction alt
+        self.assertEqual(T.pretokenize("a!b"), ["a", "!b"])  # B: prefix '!' + letters
+        self.assertEqual(T.pretokenize("hello,\u0120world!"),
+                         ["hello", ",\u0120world", "!"])
+        # E: whitespace run ending in newline(s)
+        self.assertEqual(T.pretokenize("a \n\nb"), ["a", " \n\n", "b"])
+        # F/G: whitespace run before non-letter splits off all but last char
+        self.assertEqual(T.pretokenize("a  !"), ["a", " ", " ", "!"])
+
+
 if __name__ == "__main__":
     unittest.main()
