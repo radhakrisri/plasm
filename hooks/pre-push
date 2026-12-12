@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
-# pre-push hook: run the full local gate before pushing.
+# pre-push hook: run the right gate for THIS machine.
 # Enable with:  git config core.hooksPath hooks
-exec "$(git rev-parse --show-toplevel)/scripts/verify.sh"
+# Env:          PLASM_PREPUSH_REMOTE=<host> — full gate on that strix host
+#               LLVM_OBJDUMP          — llvm-objdump path (default: PATH, then ROCm)
+exec "$(git rev-parse --show-toplevel)/scripts/pre-push.sh"

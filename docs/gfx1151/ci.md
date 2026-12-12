@@ -31,7 +31,29 @@ Enable the pre-push hook once per clone (hooks live in `hooks/`, tracked):
 git config core.hooksPath hooks
 ```
 
-Every `git push` then runs `scripts/verify.sh` first.
+Every `git push` then runs the pre-push hook (`hooks/pre-push`, which execs
+`scripts/pre-push.sh`). The hook picks one of three paths:
+
+1. **Remote full gate** — if `PLASM_PREPUSH_REMOTE=<host>` is set
+   (e.g. `PLASM_PREPUSH_REMOTE=strix-1`), the hook runs the full gate on that
+   strix host via `scripts/strix/run.sh <host> -- scripts/verify.sh`. No local
+   toolchain needed.
+2. **Local full gate** — if this machine has the toolchain (`nasm` and
+   `llvm-mc` on PATH, plus an executable `llvm-objdump` — `$LLVM_OBJDUMP`, then
+   `llvm-objdump` on PATH, then `/opt/rocm/llvm/bin/llvm-objdump`), the hook
+   runs `scripts/verify.sh` unconditionally.
+3. **Toolchain-free checks** — otherwise (a workstation without nasm/LLVM),
+   the hook runs only the toolchain-free checks — `python3 -m unittest discover
+   tests` and the workflow-YAML syntax check (`scripts/check-workflow-yaml.py`)
+   — and prints a note that the full gate runs in CI and via
+   `scripts/strix/run.sh strix-1 -- scripts/verify.sh`. The hook exits non-zero
+   if either check fails.
+
+The toolchain-free note means the hook is green on a workstation, but the full
+gate still runs in CI (and on strix hosts) — do not treat a green local push as
+full-gate green. `scripts/verify.sh` is unchanged for CI: it still runs the full
+gate, and its YAML syntax step now calls `scripts/check-workflow-yaml.py`
+(single source of truth).
 
 ### 2. Pre-submit: `.github/workflows/ci.yml`
 

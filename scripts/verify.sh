@@ -46,25 +46,7 @@ step "baremetal verify kernels" \
     make -C baremetal verify-q4-kernels verify-df-kernels verify-exl3-kernels verify-exl3-b16-kernels
 
 # 7. Workflow YAML syntax check.
-step "workflow YAML syntax" python3 - "$ROOT" <<'EOF'
-import sys
-from pathlib import Path
-root = Path(sys.argv[1])
-try:
-    import yaml
-except ImportError:
-    print("python3-yaml is required for the workflow syntax check "
-          "(e.g. apt install python3-yaml)", file=sys.stderr)
-    sys.exit(1)
-wf_dir = root / ".github" / "workflows"
-files = sorted(wf_dir.glob("*.yml")) + sorted(wf_dir.glob("*.yaml"))
-if not files:
-    print("no workflow YAML files found", file=sys.stderr)
-    sys.exit(1)
-for f in files:
-    list(yaml.safe_load_all(f.read_text()))
-    print(f"YAML OK: {f.relative_to(root)}")
-EOF
+step "workflow YAML syntax" python3 scripts/check-workflow-yaml.py "$ROOT"
 
 echo
 if [ -n "$fail_step" ]; then

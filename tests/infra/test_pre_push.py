@@ -8,8 +8,8 @@ Stdlib only, no toolchain required — must pass in CI's ubuntu:26.04 container.
 """
 import os
 import stat
+import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -46,10 +46,11 @@ class PrePushTest(unittest.TestCase):
         self.logdir.mkdir()
         for tool in ("verify.sh", "run.sh"):
             p = self.stubbin / tool
+            upper = tool.replace(".sh", "").upper()
             p.write_text(
                 "#!/bin/sh\n"
-                "printf '%s\\n' \"$@\" >> \"$STUB_LOG_DIR/%s-argv\"\n"
-                "exit \"${STUB_%s_EXIT:-0}\"\n" % (tool, tool.replace(".sh", "").upper())
+                "printf '%s\\n' \"$@\" >> \"$STUB_LOG_DIR/" + tool + "-argv\"\n"
+                "exit \"${STUB_" + upper + "_EXIT:-0}\"\n"
             )
             p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         # Stub callees live at the paths pre-push.sh execs relative to the repo.
@@ -65,6 +66,8 @@ class PrePushTest(unittest.TestCase):
         self.objdump = self.root / "llvm-objdump"
         self.objdump.write_text("#!/bin/sh\nexit 0\n")
         self.objdump.chmod(self.objdump.stat().st_mode | stat.S_IXUSR)
+        # The hermetic PATH below hides bash itself, so resolve it up front.
+        self.bash = shutil.which("bash")
 
     # -- helpers ---------------------------------------------------------
 
@@ -86,7 +89,7 @@ class PrePushTest(unittest.TestCase):
         if env_extra:
             env.update(env_extra)
         return subprocess.run(
-            ["bash", str(self.repo_pre_push)],
+            [self.bash, str(self.repo_pre_push)],
             cwd=self.repo, env=env, capture_output=True, text=True,
         )
 
