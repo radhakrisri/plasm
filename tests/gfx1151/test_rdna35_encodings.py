@@ -402,6 +402,54 @@ class TestRdna35Gfx11Encodings(unittest.TestCase):
             msg="R4_WAVE32_SUM_F32 0, 1 != llvm-mc wave32 reduction sequence",
         )
 
+    # --- VOPD dual-issue (design 6.1, copy-promoted from gfx12) --------------
+    # v_dual_fmac_f32 / v_dual_mul_f32: two VOP1 half-instructions in one
+    # 8-byte encoding. dw0 = opcode | srcX0[8:0] | vsrcX1[16:9];
+    # dw1 = dstX[31:24] | (dstY>>1)[23:17] | srcY1[16:9] | srcY0[8:0].
+    # src0 VGPRs encode as 256+n (callers pass R_VSRC(n)); scalar src0
+    # encodes as the plain SGPR number. dstY uses a 7-bit >>1 field because
+    # the hardware requires dstX and dstY to have OPPOSITE parity (the
+    # parity of dstY is implied by dstX). Operand constraints (llvm-mc,
+    # identical on gfx1151 and gfx1201, LLVM 21 and ROCm LLVM 24):
+    #   * dstX and dstY must have opposite parity;
+    #   * the two src0 (and src1) operands must use different VGPR banks —
+    #     llvm-mc rejects the same VGPR for both halves ("src0 operands must
+    #     use different VGPR banks"); scalar operands are exempt.
+    # NOTE: the kernel-local gfx12 pattern that reuses one VGPR for both
+    # halves' src0 (k_delta128_b4_fast.asm) is rejected by llvm-mc on both
+    # targets; porting those kernels needs distinct src0 registers.
+    def test_v_dual_fmac_f32(self):
+        cases = (
+            ("R4_V_DUAL_FMAC_F32 0, R_VSRC(2), 3, 1, R_VSRC(5), 6",
+             "v_dual_fmac_f32 v0, v2, v3 :: v_dual_fmac_f32 v1, v5, v6"),
+            ("R4_V_DUAL_FMAC_F32 100, R_VSRC(101), 102, 103, R_VSRC(104), 105",
+             "v_dual_fmac_f32 v100, v101, v102 :: v_dual_fmac_f32 v103, v104, v105"),
+            ("R4_V_DUAL_FMAC_F32 24, R_VSRC(7), 32, 25, R_VSRC(8), 33",
+             "v_dual_fmac_f32 v24, v7, v32 :: v_dual_fmac_f32 v25, v8, v33"),
+            ("R4_V_DUAL_FMAC_F32 1, 1, 3, 4, 1, 6",
+             "v_dual_fmac_f32 v1, s1, v3 :: v_dual_fmac_f32 v4, s1, v6"),
+        )
+        for nasm_call, llvm_src in cases:
+            with self.subTest(case=nasm_call):
+                self.check(nasm_call, llvm_src)
+
+    def test_v_dual_mul_f32(self):
+        cases = (
+            ("R4_V_DUAL_MUL_F32 1, R_VSRC(2), 3, 4, R_VSRC(5), 6",
+             "v_dual_mul_f32 v1, v2, v3 :: v_dual_mul_f32 v4, v5, v6"),
+            ("R4_V_DUAL_MUL_F32 2, R_VSRC(3), 4, 3, R_VSRC(5), 6",
+             "v_dual_mul_f32 v2, v3, v4 :: v_dual_mul_f32 v3, v5, v6"),
+            ("R4_V_DUAL_MUL_F32 100, R_VSRC(101), 102, 103, R_VSRC(104), 105",
+             "v_dual_mul_f32 v100, v101, v102 :: v_dual_mul_f32 v103, v104, v105"),
+            ("R4_V_DUAL_MUL_F32 1, 1, 3, 4, 1, 6",
+             "v_dual_mul_f32 v1, s1, v3 :: v_dual_mul_f32 v4, s1, v6"),
+            ("R4_V_DUAL_MUL_F32 0, 2, 3, 1, 2, 6",
+             "v_dual_mul_f32 v0, s2, v3 :: v_dual_mul_f32 v1, s2, v6"),
+        )
+        for nasm_call, llvm_src in cases:
+            with self.subTest(case=nasm_call):
+                self.check(nasm_call, llvm_src)
+
     # --- WMMA iu8 / iu4 (design 6.2, isa-delta 4.9) ------------------------
     # gfx1151 WMMA fragment layout differs from gfx12: iu8 uses 4-VGPR A/B
     # fragments (gfx12 uses 2), and iu4 (opcode 0xCC45) is gfx1151-only.

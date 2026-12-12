@@ -417,6 +417,39 @@
 %endmacro
 
 
+; --- VOPD dual-issue (design 6.1, copy-promoted from gfx12) ------------------
+; v_dual_fmac_f32 / v_dual_mul_f32: two VOP1 half-instructions in one
+; 8-byte encoding (byte-identical on gfx1151,
+; docs/gfx1151/encdiff-generated.md). dw0 = opcode | srcX0[8:0] |
+; vsrcX1[16:9]; dw1 = dstX[31:24] | (dstY>>1)[23:17] | srcY1[16:9] |
+; srcY0[8:0]. src0 operands are 9-bit: VGPRs encode as 256+n (pass
+; R_VSRC(n)), scalars as the plain SGPR number; src1 operands are plain
+; 8-bit VGPR indices. dstY uses a 7-bit >>1 field because the hardware
+; requires dstX and dstY to have OPPOSITE parity (dstY's parity is
+; implied by dstX). Operand constraints (llvm-mc, identical on gfx1151
+; and gfx1201, LLVM 21 and ROCm LLVM 24): the two src0 (and src1)
+; operands must use different VGPR banks - llvm-mc rejects the same VGPR
+; for both halves ("src0 operands must use different VGPR banks");
+; scalar operands are exempt. NOTE: the kernel-local gfx12 pattern that
+; reuses one VGPR for both halves' src0 (k_delta128_b4_fast.asm) is
+; rejected by llvm-mc on both targets; porting those kernels needs
+; distinct src0 registers.
+;   e.g. R4_V_DUAL_FMAC_F32 0, R_VSRC(2), 3, 1, R_VSRC(5), 6
+;        == v_dual_fmac_f32 v0, v2, v3 :: v_dual_fmac_f32 v1, v5, v6
+%macro R4_V_DUAL_FMAC_F32 6         ; dstX, srcX0, srcX1, dstY, srcY0, srcY1
+    dd (0xC8000000 | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+    dd (((%1) & 0xFF) << 24) | ((((%4) >> 1) & 0x7F) << 17) | \
+       (((%6) & 0xFF) << 9) | ((%5) & 0x1FF)
+%endmacro
+
+
+%macro R4_V_DUAL_MUL_F32 6          ; dstX, srcX0, srcX1, dstY, srcY0, srcY1
+    dd (0xC8C60000 | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+    dd (((%1) & 0xFF) << 24) | ((((%4) >> 1) & 0x7F) << 17) | \
+       (((%6) & 0xFF) << 9) | ((%5) & 0x1FF)
+%endmacro
+
+
 %macro R4_V_ADD_F32_E32 3           ; vdst, src0, vsrc1 (op=0x03)
     dd ((0x03 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
 %endmacro
