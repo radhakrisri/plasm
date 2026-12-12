@@ -202,6 +202,19 @@ distinguishes them).
   `test_rmsnorm_parity` **3/3 OK** (`Ran 3 tests in 0.198s`), k_rmsnorm.bin
   1112 bytes. **M2 GREEN.** Committed cc80be3.
 
+## M2.5 — final verification (282d0cd)
+
+- Annotated `S_TTMP9` in `toolchain/rdna35_gfx11.inc` (scratch on gfx11;
+  workgroup_id_x is **s2**, CP-supplied) and closed the isa-delta S5 open
+  question Q2 with the measured answer; recorded the min/max src0 defect in
+  isa-delta §4.8. Docs-only commit 282d0cd.
+- **Measured (strix-2, flock+timeout):** `make verify` clean (rdna.py decode
+  + readelf); `python3 -m unittest discover -s tests/gfx1151` →
+  **Ran 29 tests, OK**; `scripts/ci/no_skip_gate.py --package tests/gfx1151`
+  → **PASS (ran=29 skipped=0 failures=0 errors=0)**.
+- **M2 COMPLETE.** Commits: 17cb364, b23313b, ba49a1e, cc80be3, 7bae224,
+  282d0cd.
+
 ### Process lessons (this session)
 
 - Measure, don't reason: every split above came from a run on strix-2, not
