@@ -1,0 +1,45 @@
+# syntax=docker/dockerfile:1
+# eval-inkling-llama — pinned llama.cpp baseline image for gfx1151 (Strix Halo).
+#
+# Built rootless with podman (nothing installed on the host):
+#   podman build -t eval-inkling-llama -f scripts/bench/llama.cpp/Containerfile .
+#
+# Both moving parts are pinned: the base image by digest (docker.io/rocm/
+# dev-ubuntu-24.04:10.1.0-full, the same ROCm 10.1.x the host strix-2 runs),
+# and llama.cpp by tag AND by the exact commit the tag points at.
+# No GPU is used at build time; the compiled binary is used at runtime.
+FROM docker.io/rocm/dev-ubuntu-24.04@sha256:5ed1362ea542a928651e4c710b44024ebe98870f74159cb70f0265aec8ef0abe
+
+ARG LLAMA_CPP_TAG=v1.1.1
+ARG LLAMA_CPP_COMMIT=1579b02545274244eb159d204218d8dfab37baf0
+
+# ROCm dev images ship hipcc/clang but not the build tools llama.cpp needs.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        build-essential \
+        cmake \
+        git \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Pin llama.cpp to the release tag AND its exact commit; fail closed if the
+# tag ever moves or points at a different tree than expected.
+RUN git clone --depth 1 --branch "${LLAMA_CPP_TAG}" \
+        https://github.com/ggml-org/llama.cpp.git . \
+    && test "$(git rev-parse HEAD)" = "${LLAMA_CPP_COMMIT}"
+
+# gfx1151-only build (the GPU on strix-2): single-target keeps the build
+# time and the image small.  HIPCXX/HIP_PATH follow upstream's ROCm Dockerfile
+# and docs/build.md ("HIP").
+RUN HIPCXX="$(hipconfig -l)/clang" HIP_PATH="$(hipconfig -R)" \
+    cmake -S . -B build \
+        -DGGML_HIP=ON \
+        -DGPU_TARGETS=gfx1151 \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DLLAMA_BUILD_TESTS=OFF \
+    && cmake --build build --config Release -j"$(nproc)" \
+    && test -x /app/build/bin/llama-bench
+
+CMD ["/app/build/bin/llama-bench"]
