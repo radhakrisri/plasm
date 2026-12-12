@@ -226,3 +226,57 @@ distinguishes them).
 - Golden tests can pin bugs when the test author's mental model of the
   operand convention matches the bug; cross-check conventions against
   llvm-mc AND a second hardware-proven kernel.
+
+## M3 — QK-norm + RoPE: toolchain-gap closure (83a2adf)
+
+### Goal
+Port `k_qk_norm_rope` (gfx1201, 183 lines) to gfx1151. Two suspected
+toolchain gaps had to be measured before the port could even be written.
+
+### E50–E54 — both suspected gfx1151 gaps measured CLOSED
+- **Non-zero-offset saddr globals ARE encodable on gfx1151.** llvm-mc golden:
+  `global_load_b32 v3, v1, s[8:9] offset:1024` → `[00 04 52 dc 01 00 08 03]`;
+  `global_store_b32 v1, v13, s[4:5] offset:128` → `[80 00 6a dc 01 0d 04 00]`.
+  The internal `_R11_GLOAD_SADDR`/`_R11_GSTORE_SADDR` already accepted `off`;
+  only the PUBLIC wrappers hardcoded `off=0`. No new encoding needed.
+- **The whole gfx12 inline-constant family 240..248 is byte-identical on
+  gfx1151** (E54): every `v_mul_f32 v9, <c>, v9` for c in 240..248 encodes the
+  constant directly (src0 = 0xf0..0xf8). `R_INV2PI = 248` is legal. The value
+  is 1/(2π) = 0.15915494f = **0x3E22F983** (NOT 0x3F22F983 = 2/π) — measured
+  with python3 struct before promoting.
+- **`R4_V_ADD_F32_LIT` "opcode 4 vs 3" bug REFUTED (E53).** Assembled
+  `R4_V_ADD_F32_LIT 7, 0x358637BD, 7` with `nasm -f bin` → dw0 `0x060E0EFF`
+  = exactly llvm-mc's `v_add_f32` (opcode 3). The earlier claim was a
+  hand-decode error; the macros were correct. LESSON (again): never call a
+  macro buggy from a hand-decode — assemble and diff against llvm-mc.
+- **SGPR-src0 VOP + VOPC forms verified exact on gfx1151 (E57–E58):**
+  `v_mul_f32_e32 v9, s23, v9`=`[17 12 12 10]`; `v_cvt_f32_u32_e32 v10, s22`=
+  `[16 0c 14 7e]`; `v_cmp_gt_u32_e32 s27, v0`=`0x7C98001B`;
+  `v_cmp_gt_u32_e32 32, v0`=`0x7C9800A0`; `v_cmp_le_u32_e32 64, v0`=
+  `0x7C9600C0`. VOPC SGPR-src0 is valid on gfx1151. ⇒ every `k_qk_norm_rope`
+  instruction form is now verified byte-exact vs llvm-mc gfx1151.
+
+### nasm defaultargs (the offset-wrapper API)
+nasm 3.01 uses a **hyphenated range**: `%macro NAME 3-4 0` = 3 required args,
+4th optional defaulting to 0. (`%macro NAME 3 4 0` is REJECTED: "too many
+default macro parameters".) Verified: `A 1,2,3`→%4=0, `A 1,2,3,99`→%4=99.
+Chosen over a separate `_OFF` macro because it keeps the 3-operand call sites
+(k_rmsnorm, golden tests) byte-identical with one macro name.
+
+### Changes (commit 83a2adf)
+- `toolchain/rdna35_gfx11.inc`: added `R_F05..R_INV2PI` (240..248) %defines;
+  `R11_GLOBAL_LOAD_SADDR_B32` / `R11_GLOBAL_STORE_SADDR_B32` → `3-4 0`
+  (optional byte offset forwarded to the internal macro).
+- `tests/gfx1151/test_rdna35_encodings.py`: +`test_inline_float_constants`
+  (10 cases), +`test_v_f32_lit` (5 cases), +offset saddr cases in
+  `test_global_saddr_form` (load off=1024/0/-16, store off=128/0). Both new
+  macro families previously had ZERO golden coverage.
+
+### Measured (strix-2)
+- `python3 -m unittest tests.gfx1151.test_rdna35_encodings` → **Ran 18, OK**
+  (was 16; +2).
+- Full package `unittest discover -s tests/gfx1151` → **Ran 31 tests, OK**.
+- `scripts/ci/no_skip_gate.py --package tests/gfx1151` → **PASS (ran=31
+  skipped=0 failures=0 errors=0)**.
+- `make -C kernels/gfx1151/qwen4 kernels` clean; `k_rmsnorm.bin` UNCHANGED
+  (1112 B) — 3-arg saddr macros are backward-compatible.
