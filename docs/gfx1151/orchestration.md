@@ -27,6 +27,7 @@ update `last_turn`/`session_failures` when a worker's turn ends):
       "branch": "radhakrisri/f06-guardrails",
       "start_time": "2025-12-12T14:00:00Z",
       "base_ref": "origin/gfx1151-integration",
+      "experiment_log": "experiments/f06.md",
       "remote_work_dirs": ["strix-1:~/work/ctx_3ef4...",
                            "strix-2:~/work/ctx_3ef4..."],
       "last_turn": {"ended_at": "2025-12-12T14:35:00Z", "outcome": "idle"},
@@ -50,10 +51,10 @@ has `type`, `dispatch_id`, `severity`, `message`, and sometimes a
 | Action | Trigger | Coordinator does |
 |---|---|---|
 | `nudge-commit` | > 30 min with no commit | `orca orchestration send --type message`: "Commit what you have and push." |
-| `nudge-progress` | > 60 min with no commit **and** no new `EXPERIMENTS.md` entry | send: "Re-read the spec's deliverable; measure rather than reason." |
+| `nudge-progress` | > 60 min with no commit **and** no new entry in the worker's `experiments/<task>.md` | send: "Re-read the spec's deliverable; measure rather than reason." |
 | `continue` | a turn ended with `last_turn.outcome != "worker_done"` (not yet acknowledged) | send "Continue."; record a session failure (`session_failures += 1`), then set `last_turn.acknowledged: true` |
 | `handoff-recommendation` | 2+ session failures | `orca orchestration worker-stop`, re-dispatch with a handoff note |
-| `experiment-log-missing` / `experiment-log-stale` | no `EXPERIMENTS.md`, or none for ≥ 20 min | nudge the worker to log what it is measuring |
+| `experiment-log-missing` / `experiment-log-stale` | no `experiments/<task>.md` (registry `experiment_log`), or no entry for ≥ 20 min | nudge the worker to log what it is measuring |
 | `config-violation` | shared `.git/config` gained `user.*`, a `core.hooksPath` other than `hooks`, or a foreign origin | rerun with `--fix-config` to revert (the watchdog unsets the keys / restores the values) |
 | `remote-dir-nonstandard` | a worker's remote dir is not `~/work/<dispatch-id>` | have the worker move it, or fix the registry |
 | `cleanup-remote` | worker closed (`state: "closed"` or `--close <dispatch-id>`) | the action's `command` deletes `~/work/<dispatch-id>` on each host (`ssh <host> 'rm -rf ~/work/<dispatch-id>'`); run it with `--cleanup-execute` to let the watchdog do it |
@@ -66,12 +67,12 @@ of the `*-execute`/`--fix-config` flags the run is a pure dry-run.
 ## Known limitations
 
 - `git stash create` snapshots **tracked** changes only; untracked new files
-  are not checkpointed (verified in `EXPERIMENTS.md`, M2 entry). `stash
+  are not checkpointed (verified in `experiments/f06.md`, M2 entry). `stash
   create -u` is not an option because it would touch the working tree.
 - The watchdog does not message workers itself: nudge actions carry the text,
   the coordinator runs `orca orchestration send`. This keeps all
   orchestration-side effects in one auditable place.
-- "No progress" is measured by commits and `EXPERIMENTS.md` mtimes, not by
+- "No progress" is measured by commits and experiment-log mtimes, not by
   terminal output — a worker that reasons for an hour without measuring gets
   nudged, which is the point.
 

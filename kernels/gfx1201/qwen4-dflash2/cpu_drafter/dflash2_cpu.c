@@ -18,7 +18,12 @@
 #include <unistd.h>
 
 #define DF_MAX_THREADS 96
+// 9995WX has 12 CCDs; Strix Halo has 2. Overridable at build time
+// (make EXTRA_CFLAGS=-DDF_CCD_COUNT=2) so the barrier grouping can match the
+// host topology; the default keeps 9995WX behaviour unchanged.
+#ifndef DF_CCD_COUNT
 #define DF_CCD_COUNT   12
+#endif
 #define DF_CORES_CCD   8
 #define DF_RMS_EPS     1e-6f
 #define DF_ROPE_THETA  10000000.0
