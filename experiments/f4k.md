@@ -280,3 +280,64 @@ Chosen over a separate `_OFF` macro because it keeps the 3-operand call sites
   skipped=0 failures=0 errors=0)**.
 - `make -C kernels/gfx1151/qwen4 kernels` clean; `k_rmsnorm.bin` UNCHANGED
   (1112 B) — 3-arg saddr macros are backward-compatible.
+
+## M3 — QK-norm + RoPE: kernel port GREEN (k_qk_norm_rope)
+
+Ported `kernels/gfx1201/qwen4/kernels/k_qk_norm_rope.asm` (183 lines) to
+`kernels/gfx1151/qwen4/kernels/k_qk_norm_rope.asm`. Blob = **816 bytes**,
+assembles clean under `nasm -Wall -Werror`.
+
+### Port method (measured, not assumed)
+- **E88**: awk-extracted all 34 shared `R4_*` body macros from BOTH
+  `rdna4_gfx12.inc` and `rdna35_gfx11.inc` → **0 differing/missing**. The port
+  is therefore a pure mechanical rename; no per-instruction re-verification.
+- **E89**: `R4_S_LOAD_B256/B128` and the gfx12 `s_load`/global macros carry the
+  same 3/4-operand ordering as the gfx11 `R11_*` targets → operands unchanged.
+- **E69/E70**: gfx12-vs-gfx11 global saddr operand semantics identical (both take
+  the first register of the SGPR pair; `offset:1024`/`offset:128` fit gfx11's
+  13-bit signed field), cross-checked with llvm-mc gfx1201.
+
+### Rename map applied (all verified present in rdna35_gfx11.inc)
+- `%include rdna4_gfx12.inc` → `rdna35_gfx11.inc`; `RDNA4_KERNEL_DESC` → `R11_KERNEL_DESC`.
+- **Dropped `R4_S_MOV_B32 2, S_TTMP9`** — on gfx1151 `s2` already holds
+  `workgroup_id_x` (USER_SGPR=2, TGID_X_EN=1); gfx11's ttmp9 is scratch.
+- `R4_S_WAIT_KMCNT`/`R4_S_WAIT_DSCNT` → `R11_S_WAITCNT_LGKM` (gfx11 folds K/MC/DS
+  into lgkmcnt); `R4_S_WAIT_LOADCNT` → `R11_S_WAITCNT_VM`.
+- `R4_GLOBAL_{LOAD,STORE}_B32` → `R11_GLOBAL_{LOAD,STORE}_SADDR_B32` (4th `off`
+  operand from `83a2adf`); `R4_S_BARRIER` → `R11_S_BARRIER`;
+  `R4_S_LOAD_B256/B128` → `R11_S_LOAD_B256/B128`.
+
+### Verification of the rename (local, no GPU)
+Normalized both files (strip comments, collapse ws) and applied the rename map to
+the original: **127 instruction lines each, diff = only the `%include` line**.
+⇒ the port is byte-identical to the gfx1201 original modulo the verified renames.
+
+### Kernel structure (faithful to the original)
+18 workgroups (tgid 0..15 Q heads, 16..17 KV heads), 256 threads/wg. Shared
+`.do_norm_rope`: 256-thread LDS tree reduction (s27 128→1, `v_cmp_gt_u32`
+exec-masked), rsqrt via `v_mul_f32_lit 1/256` + `v_add_f32_lit 1e-6` +
+`v_rsq_f32`, **second barrier** ("all waves must read LDS[0] before wave 0
+overwrites LDS[0]"), normed[d] round-tripped through LDS so threads 0..31 read the
+RoPE pair (d, d+32) at `ds_read offset:128`. Partial NeoX RoPE on dims 0..63:
+`angle = pos * exp2((-d/32)*log2_theta)`, `× R_INV2PI` → turns, `v_cos/v_sin`,
+`y0 = x0*cos - x1*sin`, `y1 = x0*sin + x1*cos` stored at offsets 0 / 128. Threads
+64..255 pass normed[d] through untouched.
+
+### Measured result (strix-2, flock + timeout)
+- `k_qk_norm_rope.bin` = **816 bytes**, clean assemble.
+- `python3 -m unittest tests.gfx1151.test_qk_norm_rope_parity -v` →
+  **Ran 3 tests, OK** (FIRST-RUN GREEN):
+  - `test_gate_and_v_are_exact_f32_copies` (bit-exact gate/V copies) ok
+  - `test_pos0_rope_is_identity` (norm + gate split + cache store + indexing) ok
+  - `test_pos5_real_rope` (real cos/sin RoPE path) ok
+- Full package `discover -s tests/gfx1151` → **Ran 34 tests, OK**.
+- `no_skip_gate.py --package tests/gfx1151` → **ran=34 skipped=0 failures=0
+  errors=0 / PASS (0 skips)**.
+- `k_rmsnorm.bin` UNCHANGED at 1112 bytes.
+
+### Process lesson
+Do NOT reconstruct a kernel body from memory/headers — the first draft (written
+from the header + prologue alone) was substantially wrong (the real kernel uses a
+shared `.do_norm_rope`, an LDS round-trip for the RoPE pair, and a second
+barrier). Reading the original verbatim in bounded `sed` chunks before porting is
+the only safe path.
