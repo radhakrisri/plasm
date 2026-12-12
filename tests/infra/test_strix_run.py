@@ -51,11 +51,18 @@ class RunShTest(unittest.TestCase):
         self.logdir.mkdir()
 
     def _git(self, *args):
+        # Strip hook-injected GIT_* env vars (GIT_DIR etc.): when this suite
+        # runs inside a pre-push hook, an inherited GIT_DIR would point these
+        # commands at the REAL repository instead of the temp one — which is
+        # how the shared config got polluted with user.name=t in E1.
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("GIT_")}
         subprocess.run(["git", *args], cwd=self.repo, check=True,
-                       capture_output=True, text=True)
+                       env=env, capture_output=True, text=True)
 
     def _run(self, *args, env_extra=None, expect_ok=True):
-        env = dict(os.environ)
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("GIT_")}
         env["PATH"] = f"{self.stubdir}:{env['PATH']}"
         env["STUB_LOG_DIR"] = str(self.logdir)
         if env_extra:
@@ -120,7 +127,8 @@ class RunShTest(unittest.TestCase):
         flock_stub = self.stubdir / "flock"
         flock_stub.write_text('#!/bin/sh\nshift\nexec "$@"\n')  # drop lockfile arg
         flock_stub.chmod(flock_stub.stat().st_mode | stat.S_IXUSR)
-        env = dict(os.environ)
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith("GIT_")}
         env["PATH"] = f"{self.stubdir}:{env['PATH']}"
         env["HOME"] = str(home)
         out = subprocess.run(["bash", "-c", remote], env=env,

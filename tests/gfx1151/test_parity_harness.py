@@ -38,7 +38,8 @@ def _build_mini_gguf(tensors):
 
     tensors: list of (name, dims, type_id, payload bytes).  The data section
     is placed at a 32-byte-aligned offset after the tensor-info table with
-    deliberate slack so alignment handling is actually exercised.  Returns
+    deliberate slack so alignment handling is actually exercised.  Tensor
+    dims are packed as u64 per the real GGUF v3 layout.  Returns
     (image_bytes, data_base).
     """
     align = 32
@@ -54,7 +55,7 @@ def _build_mini_gguf(tensors):
     for name, dims, type_id, _payload in tensors:
         out += _gguf_string(name)
         out += struct.pack("<I", len(dims))
-        out += struct.pack("<" + "I" * len(dims), *dims)
+        out += struct.pack("<" + "Q" * len(dims), *dims)
         info_positions.append(len(out))
         out += struct.pack("<IQ", type_id, 0)  # offset field (patched below)
 
@@ -111,6 +112,40 @@ class TestGgufTensor(unittest.TestCase):
         img, data_base = _build_mini_gguf([("t", [32], 8, bytes(34))])
         self.assertEqual(data_base % 32, 0)
         self.assertGreater(data_base, 64)   # non-trivial header
+
+    def test_real_gguf_dim_encoding_is_u64(self):
+        """GGUF v3 stores tensor dims as u64, not u32.
+
+        Verified against the real Qwen4-35B-A3B-UD-Q4_K_M shards on the
+        strix hosts: blk.0.ffn_gate_inp.weight has dims (2048, 256) encoded
+        as two little-endian u64s.  A u32 reader desyncs the tensor-info
+        table and dies with a bogus string length (MemoryError) partway
+        through.  This test hand-builds spec-conformant bytes.
+        """
+        payload = bytes(range(34)) * 2  # two Q8_0 blocks
+        out = bytearray()
+        out += struct.pack("<II", gguf_tensor.GGUF_MAGIC, 3)
+        out += struct.pack("<QQ", 1, 0)          # 1 tensor, 0 KV pairs
+        name = b"blk.0.hand_built"
+        out += struct.pack("<Q", len(name)) + name
+        out += struct.pack("<I", 2)              # n_dims
+        out += struct.pack("<QQ", 32, 2)         # dims as u64 (spec)
+        out += struct.pack("<IQ", 8, 0)          # type Q8_0, offset 0
+        pos = len(out)
+        out += b"\xAA" * ((32 - pos % 32) % 32 or 32)
+        out += payload
+        with tempfile.NamedTemporaryFile(suffix=".gguf", delete=False) as tf:
+            tf.write(bytes(out))
+            path = tf.name
+        try:
+            g = gguf_tensor.GGUFFile(path)
+            t = g.find("blk.0.hand_built")
+            self.assertIsNotNone(t)
+            self.assertEqual(t.dims, [32, 2])
+            self.assertEqual(t.type_name, "Q8_0")
+            self.assertEqual(g.tensor_bytes(t), payload)
+        finally:
+            os.unlink(path)
 
 
 class TestContainer(unittest.TestCase):

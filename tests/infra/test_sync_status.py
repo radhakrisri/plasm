@@ -30,10 +30,20 @@ SCRIPT = os.path.join(REPO_ROOT, "scripts", "ci", "sync_status.py")
 TRACKING_MARKER = "<!-- upstream-sync:main-ahead -->"
 
 
+def _clean_env(extra=None):
+    """Env without hook-injected GIT_* vars: when this suite runs inside a
+    git hook, an inherited GIT_DIR would redirect every `git -C <temp>` to
+    the caller's repository (see EXPERIMENTS.md, F0.6)."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("GIT_")}
+    env.update(extra or {})
+    return env
+
+
 def git(repo, *args):
     proc = subprocess.run(
         ["git", "-C", repo] + list(args),
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, env=_clean_env(),
     )
     return proc.stdout.strip()
 
@@ -42,6 +52,7 @@ def run_script(*args, cwd=None):
     return subprocess.run(
         ["python3", SCRIPT] + list(args),
         capture_output=True, text=True, cwd=cwd or REPO_ROOT,
+        env=_clean_env(),
     )
 
 
@@ -54,18 +65,18 @@ class SyncStatusTestBase(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.repo = os.path.join(self.tmp.name, "repo")
         os.makedirs(self.repo)
-        env = {
+        self.git_env = _clean_env({
             "PATH": os.environ.get("PATH", ""),
             "HOME": self.tmp.name,
             "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
             "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
-        }
-        self.git_env = env
+        })
 
         def g(*args):
             return subprocess.run(
                 ["git", "-C", self.repo] + list(args),
-                capture_output=True, text=True, check=True, env=env,
+                capture_output=True, text=True, check=True,
+                env=self.git_env,
             ).stdout.strip()
         self.g = g
 
