@@ -193,6 +193,34 @@ class ExperimentLogCheckTests(SandboxRepoMixin, unittest.TestCase):
         types = [a["type"] for a in actions]
         self.assertIn("experiment-log-stale", types)
 
+    def test_per_task_log_path_from_registry(self):
+        # Parallel branches must not share one log file: a worker's log is
+        # experiments/<task>.md, named by the registry's experiment_log field.
+        repo, env = self.make_repo(with_experiments=True)
+        now = 1_700_003_600.0
+        # the shared root file is fresh, but this worker's own log is missing
+        self.set_mtime(os.path.join(repo, "EXPERIMENTS.md"), now - 60)
+        w = dict(self._worker(repo, now - 7200), experiment_log="experiments/f3.md")
+        types = [a["type"] for a in watchdog.evaluate(w, now)]
+        self.assertIn("experiment-log-missing", types)
+        os.makedirs(os.path.join(repo, "experiments"))
+        log = os.path.join(repo, "experiments", "f3.md")
+        with open(log, "w") as f:
+            f.write("# F3\n")
+        self.set_mtime(log, now - 1201)
+        types = [a["type"] for a in watchdog.evaluate(w, now)]
+        self.assertIn("experiment-log-stale", types)
+        self.set_mtime(log, now - 60)
+        types = [a["type"] for a in watchdog.evaluate(w, now)]
+        self.assertNotIn("experiment-log-stale", types)
+        self.assertNotIn("experiment-log-missing", types)
+
+    def test_registry_keeps_experiment_log_field(self):
+        workers = watchdog.parse_registry({"workers": [{
+            "dispatch_id": "ctx_x", "worktree": "/tmp/x", "start_time": 1700000000,
+            "experiment_log": "experiments/f4h.md"}]})
+        self.assertEqual(workers[0].get("experiment_log"), "experiments/f4h.md")
+
     def test_fresh_log_not_flagged(self):
         repo, env = self.make_repo(with_experiments=True)
         now = 1_700_003_600.0
