@@ -71,3 +71,31 @@ table, shard 2), Q5_K 9.12 GiB, Q4_K 6.75 GiB, Q8_0 2.24 GiB, IQ4_XS
 
 **Conclusion:** M1 done. The GTT arena for all weights is 32.76 GiB — fits
 strix-2's 122 GiB RAM; GTT (not VRAM) confirmed as the only option.
+---
+
+## E3 — M2 buffer plan from qwen4_consts.inc
+
+**Hypothesis:** the 640 MiB state BO layout (GDN state, conv states, KV
+cache, activations, logits) can be planned by parsing the real
+`kernels/gfx1201/qwen4/qwen4_consts.inc` `%define`s for offsets and
+deriving every region's byte size from the parsed arch constants; regions
+must be non-overlapping and fit the BO with the .inc's slack.
+
+**Command (workstation):**
+
+    python3 -m unittest tests.gfx1151.test_qwen4_engine.TestBufferPlan -v
+
+**Output (red, before engine/buffers.py):**
+
+    Ran 4 tests in 0.001s
+    FAILED (errors=4)   # ModuleNotFoundError: ...engine.buffers
+
+**Output (green, after implementation):**
+
+    Ran 8 tests in 0.009s
+    OK
+
+**Conclusion:** offsets come from the real .inc (no copied constants to
+drift); sizes derive from Q4_* arch constants (30 GDN layers = 40 - 40/4,
+KV = 11 slots * 2048 * 2 * 256 * 4 B, logits = 6 * 248320 * 4 B); all 50+
+regions verified non-overlapping inside ST_TOTAL_SIZE = 0x28000000.

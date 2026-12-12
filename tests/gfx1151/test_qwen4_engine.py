@@ -129,5 +129,82 @@ class TestPlacementPlan(unittest.TestCase):
         self.assertEqual(plan.total_size, 0)
 
 
+# ---------------------------------------------------------------------------
+# M2: buffer plan from qwen4_consts.inc
+# ---------------------------------------------------------------------------
+
+CONSTS_INC = (REPO_ROOT / "kernels/gfx1201/qwen4/qwen4_consts.inc")
+
+
+class TestBufferPlan(unittest.TestCase):
+    """State/activation buffer plan parsed from the real qwen4_consts.inc."""
+
+    def test_defines_parsed_from_inc(self):
+        from kernels.gfx1151.qwen4.engine import buffers
+        d = buffers.parse_defines(str(CONSTS_INC))
+        self.assertEqual(d["Q4_N_LAYER"], 40)
+        self.assertEqual(d["Q4_N_EMBD"], 2048)
+        self.assertEqual(d["Q4_HC_DIM"], 8192)
+        self.assertEqual(d["Q4_N_VOCAB"], 248320)
+        self.assertEqual(d["ST_TOTAL_SIZE"], 0x28000000)      # 640 MiB
+        self.assertEqual(d["ST_GDN_STATE"], 0x00000000)
+        self.assertEqual(d["ST_KV_K"], 0x1C000000)
+        self.assertEqual(d["ST_KV_V"], 0x1EC00000)
+        self.assertEqual(d["ACT_LOGITS"], 0x22400000)
+        # arithmetic defines evaluate: Q4_PLE_HIST == (4 - 1) * 3
+        self.assertEqual(d["Q4_PLE_HIST"], 9)
+
+    def test_regions_nonoverlapping_within_state_bo(self):
+        from kernels.gfx1151.qwen4.engine import buffers
+        plan = buffers.plan_buffers(str(CONSTS_INC))
+        regions = sorted(plan.regions, key=lambda r: r.offset)
+        self.assertGreater(len(regions), 40)  # state + all activations
+        prev_end = 0
+        for r in regions:
+            self.assertGreaterEqual(r.offset, prev_end,
+                                    f"{r.name} overlaps previous region")
+            self.assertGreater(r.size, 0, f"{r.name} has zero size")
+            self.assertLessEqual(r.offset + r.size, plan.total_size,
+                                 f"{r.name} past end of the state BO")
+            prev_end = r.offset + r.size
+        self.assertEqual(plan.total_size, 0x28000000)
+
+    def test_state_sizes_derived_from_arch_consts(self):
+        from kernels.gfx1151.qwen4.engine import buffers
+        plan = buffers.plan_buffers(str(CONSTS_INC))
+        reg = {r.name: r for r in plan.regions}
+        d = plan.defines
+        # 30 GDN layers (40 layers, every 4th is full attention), state
+        # [32 v-heads][128][128] f32.
+        n_gdn = d["Q4_N_LAYER"] - d["Q4_N_LAYER"] // 4
+        self.assertEqual(n_gdn, 30)
+        self.assertEqual(
+            reg["ST_GDN_STATE"].size,
+            n_gdn * d["Q4_SSM_N_V_HEADS"] * d["Q4_SSM_D_STATE"]
+            * d["Q4_SSM_D_STATE"] * 4)
+        # KV cache: 11 slots (10 trunk + 1 MTP) * 2048 seq * 2 kv-heads
+        # * 256 head-dim * f32.
+        kv = 11 * 2048 * 2 * 256 * 4
+        self.assertEqual(reg["ST_KV_K"].size, kv)
+        self.assertEqual(reg["ST_KV_V"].size, kv)
+        # Logits: B=6 * vocab * f32, sized off the parsed Q4_N_VOCAB.
+        self.assertEqual(reg["ACT_LOGITS"].size, 6 * d["Q4_N_VOCAB"] * 4)
+        # GDN conv state: 30 layers * 3 * conv-dim(8192) * f32.
+        self.assertEqual(reg["ST_GDN_CONV"].size, 30 * 3 * 8192 * 4)
+
+    def test_activation_gaps_are_consistent(self):
+        # Every activation must fit in the gap before the next region; the
+        # .inc leaves slack (B=6 sizing), so a wrong size formula would
+        # either overlap or blow past the BO.
+        from kernels.gfx1151.qwen4.engine import buffers
+        plan = buffers.plan_buffers(str(CONSTS_INC))
+        act = [r for r in plan.regions if r.name.startswith("ACT_")]
+        self.assertGreater(len(act), 25)
+        by_off = sorted(plan.regions, key=lambda r: r.offset)
+        for r, nxt in zip(by_off, by_off[1:]):
+            self.assertLessEqual(r.size, nxt.offset - r.offset,
+                                 f"{r.name} does not fit before {nxt.name}")
+
+
 if __name__ == "__main__":
     unittest.main()
