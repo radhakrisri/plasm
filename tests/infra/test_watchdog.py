@@ -484,3 +484,32 @@ class CliDryRunTests(SandboxRepoMixin, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class WipPushEnvTests(unittest.TestCase):
+    """The WIP push must reach GitHub: keep the user's global git config (it holds
+    the gh credential helper) and skip the pre-push gate (a WIP snapshot is not a
+    release). Regression: the push ran with GIT_CONFIG_GLOBAL=/dev/null and failed
+    with 'could not read Username'."""
+
+    def test_push_keeps_global_config_and_skips_hooks(self):
+        calls = []
+        real_run = watchdog.subprocess.run
+
+        def fake_run(cmd, **kw):
+            calls.append((cmd, kw.get("env") or {}))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        watchdog.subprocess.run = fake_run
+        try:
+            watchdog._git_push(["origin", "abc:refs/heads/wip/x"], "/tmp/repo")
+        finally:
+            watchdog.subprocess.run = real_run
+        cmd, env = calls[0]
+        self.assertIn("--no-verify", cmd)
+        self.assertNotEqual(env.get("GIT_CONFIG_GLOBAL"), os.devnull)
+        self.assertNotIn("GIT_DIR", env)
+        refspec = cmd[-1]
+        self.assertTrue(refspec.split(":", 1)[1].startswith("refs/heads/wip/"))
+
+    def test_push_refuses_non_wip_refs(self):
+        with self.assertRaises(ValueError):
+            watchdog._git_push(["origin", "abc:refs/heads/main"], "/tmp/repo")
