@@ -74,6 +74,13 @@ jobs:
       - name: Verify (unit tests + offline build/verify of all kernels)
         run: scripts/verify.sh
 
+      # F0.6 no-skip gate: the LLVM_MC lesson from the E1 evaluation — the
+      # gfx1151 golden-encoding tests skipped silently here once, and the job
+      # stayed green while nothing was verified. Any skip in tests/gfx1151/
+      # is now a hard failure (llvm is installed above, so they must run).
+      - name: No-skip gate (gfx1151 golden tests must actually run)
+        run: python3 scripts/ci/no_skip_gate.py --package tests/gfx1151
+
   gpu:
     name: gpu (self-hosted gfx1151)
     # Only when the repo variable GPU_CI is on, and only for pushes or
