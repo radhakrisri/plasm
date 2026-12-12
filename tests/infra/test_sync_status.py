@@ -33,7 +33,7 @@ TRACKING_MARKER = "<!-- upstream-sync:main-ahead -->"
 def _clean_env(extra=None):
     """Env without hook-injected GIT_* vars: when this suite runs inside a
     git hook, an inherited GIT_DIR would redirect every `git -C <temp>` to
-    the caller's repository (see EXPERIMENTS.md, F0.6)."""
+    the caller's repository (see experiments/f06.md)."""
     env = {k: v for k, v in os.environ.items()
            if not k.startswith("GIT_")}
     env.update(extra or {})
