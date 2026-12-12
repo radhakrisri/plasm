@@ -750,16 +750,24 @@
 ; CLASSIC v_min_f32/v_max_f32, which have DIFFERENT NaN semantics (classic
 ; propagates NaN, the NUM variants ignore it).  Kernels written against the
 ; gfx12 NUM variants must clamp explicitly on gfx11 (isa-delta 4.8).
-;   dw0 = (op << 25) | 0x100 | (dst << 17) | (src1 << 9) | src0
-;   op = 0x0F (min) / 0x10 (max); the 0x100 constant bit distinguishes these
-;   from the gfx12 NUM encodings (which use a 9-bit src0 field).
-%macro R11_V_MIN_F32_E32 3          ; vdst, src0, vsrc1 (op=0x0F)
-    dd ((0x0F << 25) | 0x100 | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0xFF))
+;   dw0 = (op << 25) | (dst << 17) | (src1 << 9) | src0 (9-bit)
+;   op = 0x0F (min) / 0x10 (max).  src0 bit [8] is the VGPR/SGPR selector
+;   (llvm-mc gfx1151 golden: VGPR src0 -> 0x100|reg, e.g.
+;   v_max_f32_e32 v1, v10, v3 -> src0 = 0x10A; SGPR src0 -> reg, e.g.
+;   v_min_f32_e32 v12, s22, v12 -> src0 = 0x016), so pass it through with
+;   & 0x1FF: R_VSRC(v) = 0x100|v for VGPR sources, bare n for SGPR sources.
+;   Do NOT OR a constant 0x100 into src0: that forces SGPR sources to be
+;   read as (uninitialized) VGPRs - it silently corrupted the Q8_1 clamp
+;   (d = amax/127 stayed right via R_VSRC, but s = d*sum(q) and the i8
+;   codes became CWSR garbage because min/max read v22/v23 instead of
+;   s22/s23 holding +/-127.0f).
+%macro R11_V_MIN_F32_E32 3          ; vdst, src0 (9-bit: bare=SGPR, R_VSRC=VGPR), vsrc1 (op=0x0F)
+    dd ((0x0F << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
 %endmacro
 
 
-%macro R11_V_MAX_F32_E32 3          ; vdst, src0, vsrc1 (op=0x10)
-    dd ((0x10 << 25) | 0x100 | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0xFF))
+%macro R11_V_MAX_F32_E32 3          ; vdst, src0 (9-bit: bare=SGPR, R_VSRC=VGPR), vsrc1 (op=0x10)
+    dd ((0x10 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
 %endmacro
 
 

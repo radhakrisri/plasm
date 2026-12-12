@@ -347,18 +347,29 @@ class TestRdna35Gfx11Encodings(unittest.TestCase):
     # offers only the CLASSIC v_min_f32/v_max_f32, which have DIFFERENT NaN
     # semantics (classic propagates NaN, the NUM variants ignore it). Kernels
     # written against the gfx12 NUM variants must clamp explicitly on gfx11
-    # (isa-delta 4.8). Encoding: dw0 = (op<<25) | 0x100 | (dst<<17) |
-    # (src1<<9) | src0 with op=0x0F (min) / 0x10 (max); the 0x100 constant
-    # bit distinguishes these from the gfx12 NUM encodings.
+    # (isa-delta 4.8). Encoding: dw0 = (op<<25) | (dst<<17) | (src1<<9) |
+    # src0 with op=0x0F (min) / 0x10 (max); src0 bit [8] selects VGPR (1) vs
+    # SGPR (0), so VGPR sources are written R_VSRC(n) and bare numbers are
+    # SGPRs.  (An earlier macro revision OR'd a constant 0x100 into src0,
+    # which made bare SGPR sources read UNINITIALIZED VGPRs - the Q8_1 clamp
+    # bug: d stayed right via R_VSRC but s/qs became CWSR garbage. The
+    # SGPR cases below pin the fix.)
     def test_v_min_max_f32(self):
         cases = (
-            ("R11_V_MIN_F32_E32 1, 2, 3", "v_min_f32_e32 v1, v2, v3"),
-            ("R11_V_MAX_F32_E32 1, 2, 3", "v_max_f32_e32 v1, v2, v3"),
-            ("R11_V_MIN_F32_E32 0, 0, 0", "v_min_f32_e32 v0, v0, v0"),
-            ("R11_V_MAX_F32_E32 0, 0, 0", "v_max_f32_e32 v0, v0, v0"),
-            ("R11_V_MIN_F32_E32 200, 150, 100", "v_min_f32_e32 v200, v150, v100"),
-            ("R11_V_MAX_F32_E32 200, 150, 100", "v_max_f32_e32 v200, v150, v100"),
-            ("R11_V_MAX_F32_E32 255, 254, 253", "v_max_f32_e32 v255, v254, v253"),
+            ("R11_V_MIN_F32_E32 1, R_VSRC(2), 3", "v_min_f32_e32 v1, v2, v3"),
+            ("R11_V_MAX_F32_E32 1, R_VSRC(2), 3", "v_max_f32_e32 v1, v2, v3"),
+            ("R11_V_MIN_F32_E32 0, R_VSRC(0), 0", "v_min_f32_e32 v0, v0, v0"),
+            ("R11_V_MAX_F32_E32 0, R_VSRC(0), 0", "v_max_f32_e32 v0, v0, v0"),
+            ("R11_V_MIN_F32_E32 200, R_VSRC(150), 100", "v_min_f32_e32 v200, v150, v100"),
+            ("R11_V_MAX_F32_E32 200, R_VSRC(150), 100", "v_max_f32_e32 v200, v150, v100"),
+            ("R11_V_MAX_F32_E32 255, R_VSRC(254), 253", "v_max_f32_e32 v255, v254, v253"),
+            # SGPR src0 (bit [8] = 0): the Q8_1 clamp pattern from
+            # q8_1_inline_r11.inc (clamp q to +/-127.0f held in SGPRs).
+            # These fail if the macro forces src0 bit [8].
+            ("R11_V_MIN_F32_E32 12, 22, 12", "v_min_f32_e32 v12, s22, v12"),
+            ("R11_V_MAX_F32_E32 12, 23, 12", "v_max_f32_e32 v12, s23, v12"),
+            ("R11_V_MIN_F32_E32 3, 2, 3", "v_min_f32_e32 v3, s2, v3"),
+            ("R11_V_MAX_F32_E32 1, 105, 2", "v_max_f32_e32 v1, s105, v2"),
         )
         for nasm_call, llvm_src in cases:
             with self.subTest(case=nasm_call):
