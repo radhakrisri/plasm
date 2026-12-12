@@ -342,6 +342,35 @@ class TestRdna35Gfx11Encodings(unittest.TestCase):
                         f"docstring for the ROCm-LLVM-24 vs Ubuntu-LLVM-21 delta)",
                 )
 
+    # --- VALU e32 macros used by k_gemv_q8, with R_VSRC (VGPR) src0 --------
+    # Settled by measurement on strix-1 (coordinator, nasm vs llvm-mc
+    # gfx1151): R4_V_MUL_F32_E32 / R4_V_FMAC_F32_E32 / R4_V_CVT_F32_I32_E32 /
+    # R4_V_CVT_F32_F16_E32 emit llvm's bytes WHEN src0 is passed as R_VSRC(n)
+    # (9-bit operand: VGPR = 256+n).  A bare n encodes an SGPR instead.  The
+    # register numbers below mirror the real k_gemv_q8 call sites (v14..v23).
+    def test_valu_e32_vsrc_operands(self):
+        cases = (
+            ("R4_V_MUL_F32_E32 1, R_VSRC(2), 3",
+             "v_mul_f32_e32 v1, v2, v3"),
+            ("R4_V_MUL_F32_E32 15, R_VSRC(15), 14",
+             "v_mul_f32_e32 v15, v15, v14"),
+            ("R4_V_FMAC_F32_E32 1, R_VSRC(2), 3",
+             "v_fmac_f32_e32 v1, v2, v3"),
+            ("R4_V_FMAC_F32_E32 1, R_VSRC(15), 22",
+             "v_fmac_f32_e32 v1, v15, v22"),
+            ("R4_V_CVT_F32_I32_E32 1, R_VSRC(2)",
+             "v_cvt_f32_i32_e32 v1, v2"),
+            ("R4_V_CVT_F32_I32_E32 22, R_VSRC(22)",
+             "v_cvt_f32_i32_e32 v22, v22"),
+            ("R4_V_CVT_F32_F16_E32 1, R_VSRC(2)",
+             "v_cvt_f32_f16_e32 v1, v2"),
+            ("R4_V_CVT_F32_F16_E32 15, R_VSRC(15)",
+             "v_cvt_f32_f16_e32 v15, v15"),
+        )
+        for nasm_call, llvm_src in cases:
+            with self.subTest(case=nasm_call):
+                self.check(nasm_call, llvm_src)
+
     # --- v_min_f32 / v_max_f32 (classic, design 6.2) -----------------------
     # gfx1151 has NO v_min_num_f32/v_max_num_f32 (llvm-mc rejects them); it
     # offers only the CLASSIC v_min_f32/v_max_f32, which have DIFFERENT NaN
