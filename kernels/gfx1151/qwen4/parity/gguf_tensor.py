@@ -191,7 +191,8 @@ def load_model(model_dir):
     m._by_name = _by_name
 
     def find(name):
-        return _by_name.get(name)
+        hit = _by_name.get(name)
+        return hit[1] if hit else None   # Tensor, matching GGUFFile.find
 
     def tensor_bytes(name):
         sh, t = _by_name[name]

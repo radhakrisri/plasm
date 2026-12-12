@@ -94,6 +94,9 @@ def gemv_q8_case(W_bytes, xq8_1, M, K, kernel_path=None, **run_kw):
       +0x08 u64 W_q8_0 (M*K)
       +0x10 u64 x_q8_1 (K/32 * 40)
       +0x18 u32 M, +0x1C u32 K   (packed in one u64 slot)
+    grid_x = ceil(M/2) * 32: the kernel computes TWO rows per wave, and
+    kfd dispatches num_wg = grid_x / block_x workgroups, so grid_x must be a
+    multiple of block_x (M*16 would dispatch 0 workgroups for odd M).
     Returns y as a list of f32-representable floats.
     """
     from . import container, ref
@@ -110,13 +113,13 @@ def gemv_q8_case(W_bytes, xq8_1, M, K, kernel_path=None, **run_kw):
         container.seg_ref(2),          # x
         M | (K << 32),                 # {u32 M, u32 K}
     ]
-    grid_x = M * 16
+    grid_x = ((M + 1) // 2) * 32   # ceil(M/2) waves x 32 threads
     outs, timing = run_kernel(
         kernel_bin,
         [bytes(y), W_bytes, xq8_1],
         kernarg, grid_x, 32,
         **run_kw)
-    (y_out,) = outs
+    y_out = outs[0]   # segment 0 is the f32[M] output (W and x are inputs)
     vals = list(struct.unpack("<" + "f" * M, y_out[:4 * M]))
     return vals, timing
 
