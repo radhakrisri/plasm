@@ -104,7 +104,7 @@ class TestRmsnormParity(unittest.TestCase):
 
     def test_real_hc_attn_norm_4_groups(self):
         """Real blk.0.hc_attn_norm.weight F32[8192]: 4 groups x dim=2048."""
-        t = self.model.find("blk.0.hc_attn_norm.weight")
+        t = self.model.find("blk.0.hc_attn_norm.weight")[1]
         self.assertIsNotNone(t, "blk.0.hc_attn_norm.weight not found in model")
         self.assertEqual(t.type_name, "F32")
         self.assertEqual(t.dims[0], 8192)
@@ -121,7 +121,7 @@ class TestRmsnormParity(unittest.TestCase):
 
     def test_real_ssm_norm_single_group(self):
         """Real blk.0.ssm_norm.weight F32[128]: 1 group x dim=128 (< block)."""
-        t = self.model.find("blk.0.ssm_norm.weight")
+        t = self.model.find("blk.0.ssm_norm.weight")[1]
         self.assertIsNotNone(t, "blk.0.ssm_norm.weight not found in model")
         self.assertEqual(t.type_name, "F32")
         self.assertEqual(t.dims[0], 128)
@@ -139,7 +139,6 @@ class TestRmsnormParity(unittest.TestCase):
     def test_q8_epilogue_matches_f32_output(self):
         """Fused Q8_1 epilogue: dequant(out_q8) tracks the kernel's own f32
         out within half a quantization step of each 32-element block."""
-        t = self.model.find("blk.0.ssm_norm.weight")
         w = list(struct.unpack("<128f", self.model.tensor_bytes(
             "blk.0.ssm_norm.weight")))
         dim, n_groups = 128, 1

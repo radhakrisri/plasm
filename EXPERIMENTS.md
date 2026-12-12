@@ -1,72 +1,68 @@
-# EXPERIMENTS.md — F4-kernels (gfx1151 RMSNorm + non-GEMV decode kernels)
+# EXPERIMENTS.md — plasm
 
-One entry per thing verified by running it: hypothesis → command → real
-output (red first, then green) → conclusion. Host: **strix-2** unless stated.
-All GPU work under `flock /srv/plasm/gpu.lock`. Remote workdir:
-`~/work/ctx_7e5f5f517866`.
+Hypothesis → exact command → real output → conclusion. One entry per thing
+verified by running it (not by reasoning). Append; do not rewrite history.
 
 ---
 
-## M0.1 — merge integration + harness self-test after F0.6 hooks landed
+## M1: watchdog nudges fire on the fixed timers (F0.6)
 
-- **hypothesis:** merging `origin/gfx1151-integration` (F0.6 guardrails,
-  no-skip gate, spec template; latest = `15da29c`) into
-  `radhakrisri/f4-kernels` @ `a994b92` is trivial, and the F3 parity harness
-  still self-tests and passes its offline tests on strix-2.
-- **command:**
-  ```
-  git fetch origin && git merge origin/gfx1151-integration   # -> 74512d1
-  rsync -a --delete --exclude .git --exclude build ./ strix-2:~/work/ctx_7e5f5f517866/
-  ssh strix-2 'cd ~/work/ctx_7e5f5f517866 && make -C kernels/gfx1151/qwen4 all'
-  ssh strix-2 'cd ~/work/ctx_7e5f5f517866 && flock /srv/plasm/gpu.lock \
-    python3 -m kernels.gfx1151.qwen4.parity.run_case --selftest'
-  ```
-- **output (real):** merge clean (no conflicts); `k_run` built;
-  `selftest OK`. `python3 -m unittest discover -s tests/gfx1151` on strix-2:
-  all pre-existing tests pass (see M1.1 output for the full count).
-- **conclusion:** M0 done. Harness (incl. the u64 GGUF-dims fix `a994b92`)
-  is healthy on strix-2 post-merge.
+- **Hypothesis:** `scripts/orchestration/watchdog.py` emits `nudge-commit`
+  only past 30 min without a commit and `nudge-progress` only past 60 min
+  without progress; a fresh `EXPERIMENTS.md` counts as progress.
+- **Command:** `python3 -m unittest tests.infra.test_watchdog -v`
+  (tests build temp repos with `HOME`, `GIT_CONFIG_GLOBAL`,
+  `GIT_CONFIG_NOSYSTEM=1` in the subprocess env; never touch this repo's
+  config).
+- **Output:** red first — `Ran 1 test ... FAILED (errors=1)` (module did not
+  exist). After implementing `scripts/orchestration/watchdog.py`:
+  `Ran 15 tests in 0.259s — OK`.
+- **Conclusion:** timer, stall and experiment-log logic verified on a
+  back-dated seed commit + injected `--now`; boundary at exactly 30 min does
+  not nudge (strict `>`), 30 min + 1 s does.
+## M2: `git stash create` does not snapshot untracked files (F0.6)
 
-## M0.2 — take F3's R11_KERNEL_DESC + saddr-form globals instead of writing a second one
+- **Hypothesis:** the WIP auto-checkpoint (`git stash create` + push to
+  `wip/<branch>`) captures any uncommitted change, including new untracked
+  files.
+- **Command:** sandboxed temp repo (bare origin, `HOME`/`GIT_CONFIG_GLOBAL`/
+  `GIT_CONFIG_NOSYSTEM=1` env), dirty an *untracked* `wip.txt`, run
+  `checkpoint_wip(..., execute=True)`.
+- **Output:** red — `refs/heads/wip/main` never appeared on origin;
+  `git stash create` printed nothing because untracked files are not
+  stashed. Re-run dirtying the *tracked* `README.md`: push succeeded,
+  `refs/heads/wip/main` present, worker branch and index untouched.
+- **Conclusion:** the checkpoint only covers modifications to tracked files
+  (documented in `docs/gfx1151/orchestration.md`); adding `-u` is not an
+  option for `stash create` because it would touch the working tree.
 
-- **hypothesis:** F3's toolchain commit `a941ac5` (on
-  `origin/radhakrisri/f3-gemv-moe`, not yet in integration) adds exactly the
-  pieces the RMSNorm port needs: `R11_KERNEL_DESC` (64-byte HSA descriptor,
-  layout proven by hardware-verified k_smoke) and
-  `R11_GLOBAL_{LOAD,STORE}_*_SADDR` (classic MUBUF saddr form, the form
-  k_smoke's hardware-verified store uses). Cherry-picking it avoids a second
-  descriptor definition.
-- **command:** `git cherry-pick a941ac5` → `d57c8fd`; then on strix-2:
-  `python3 -m unittest discover -s tests/gfx1151 -v` (includes F3's new
-  golden tests `test_global_saddr_form`,
-  `test_global_store_saddr_b32_matches_k_smoke_hardware_bytes`).
-- **output (real):** cherry-pick applied clean. Golden tests pass on strix-2
-  against ROCm LLVM (see M1.1: 26 tests, only failure is the not-yet-built
-  k_rmsnorm.bin).
-- **conclusion:** taken from F3's branch per the task rule ("take it from
-  integration or F3's branch rather than writing a second one, and say so").
-  If F3's PR lands first, this cherry-pick merges as identical content.
+## M4: the no-skip gate catches the LLVM_MC situation on a toolchain-less host (F0.6)
 
-## M1.1 — RED: test_rmsnorm_parity.py fails because k_rmsnorm.bin does not exist
+- **Hypothesis:** `scripts/ci/no_skip_gate.py` fails (exit 1) on this
+  workstation, where llvm-mc is absent and the gfx1151 golden tests skip.
+- **Command:** `python3 scripts/ci/no_skip_gate.py --package tests/gfx1151`
+- **Output:** `NO-SKIP GATE: package=tests/gfx1151 ran=24 skipped=14
+  failures=0 errors=0` + `NO-SKIP GATE: FAIL` listing all 14 skipped test
+  names; exit code 1.
+- **Conclusion:** the gate turns the E1 "green CI, zero verification"
+  failure mode into a red job; the CI offline job (which installs llvm and
+  exports LLVM_MC) runs the same tests without skips, so the gate passes
+  there and fails only when something silently skips.
 
-- **hypothesis:** the new parity test (real `blk.0.hc_attn_norm.weight`
-  F32[8192] as 4x2048 grouped RMSNorm, real `blk.0.ssm_norm.weight` F32[128],
-  fused-Q8_1 epilogue check) fails loudly — not skips — while the kernel is
-  missing.
-- **command:**
-  ```
-  rsync -a --delete --exclude .git --exclude build ./ strix-2:~/work/ctx_7e5f5f517866/
-  ssh strix-2 'cd ~/work/ctx_7e5f5f517866 && flock /srv/plasm/gpu.lock \
-    python3 -m unittest discover -s tests/gfx1151 -v'
-  ```
-- **output (real, red):**
-  ```
-  setUpClass (test_rmsnorm_parity.TestRmsnormParity) ... ERROR
-  AssertionError: k_rmsnorm.bin not built
-    (/home/rks/work/ctx_7e5f5f517866/kernels/gfx1151/qwen4/build/k_rmsnorm.bin)
-  Ran 26 tests in 0.522s
-  FAILED (errors=1)
-  ```
-  All 25 pre-existing tests (encodings goldens, parity-harness offline,
-  F3 saddr goldens) pass.
-- **conclusion:** RED committed. M2 must make these 3 tests green.
+## M4+: hook env leaks GIT_DIR into the test suite and pollutes the repo (F0.6)
+
+- **Hypothesis:** the pre-push failure on `git push` came from my new tests.
+- **Command:** `git push -u origin <branch>` with a stub pre-push hook that
+  dumps `env | grep ^GIT_`; then `git log` afterwards.
+- **Output:** the hook env contains
+  `GIT_DIR=/home/rks/.../plasm/.git/worktrees/f06-guardrails`. The
+  pre-existing `tests/infra/test_strix_run.py` ran `git init`/`git commit`
+  in a temp dir while inheriting that `GIT_DIR`: it committed `init` onto
+  this worktree's branch and left `f.txt` deleted. Recovered with
+  `git reset --hard 999bb0b`.
+- **Conclusion:** every git-spawning test/helper must strip hook-injected
+  `GIT_*` env vars (`GIT_DIR`, `GIT_INDEX_FILE`, ...). Fixed in
+  `watchdog._git` (HOOK_ENV_KEYS) and `test_strix_run.py`; regression test
+  `HookEnvLeakTests` proves commands still answer from the temp repo when
+  `GIT_DIR` points at a sentinel. This is the exact mechanism behind the
+  `user.name=t` pollution the identity hook now blocks.
