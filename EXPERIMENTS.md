@@ -20,3 +20,18 @@ verified by running it (not by reasoning). Append; do not rewrite history.
 - **Conclusion:** timer, stall and experiment-log logic verified on a
   back-dated seed commit + injected `--now`; boundary at exactly 30 min does
   not nudge (strict `>`), 30 min + 1 s does.
+## M2: `git stash create` does not snapshot untracked files (F0.6)
+
+- **Hypothesis:** the WIP auto-checkpoint (`git stash create` + push to
+  `wip/<branch>`) captures any uncommitted change, including new untracked
+  files.
+- **Command:** sandboxed temp repo (bare origin, `HOME`/`GIT_CONFIG_GLOBAL`/
+  `GIT_CONFIG_NOSYSTEM=1` env), dirty an *untracked* `wip.txt`, run
+  `checkpoint_wip(..., execute=True)`.
+- **Output:** red — `refs/heads/wip/main` never appeared on origin;
+  `git stash create` printed nothing because untracked files are not
+  stashed. Re-run dirtying the *tracked* `README.md`: push succeeded,
+  `refs/heads/wip/main` present, worker branch and index untouched.
+- **Conclusion:** the checkpoint only covers modifications to tracked files
+  (documented in `docs/gfx1151/orchestration.md`); adding `-u` is not an
+  option for `stash create` because it would touch the working tree.

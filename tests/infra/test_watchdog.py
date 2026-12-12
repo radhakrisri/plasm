@@ -59,14 +59,18 @@ class SandboxRepoMixin:
         repo = os.path.join(tmp.name, "repo")
         os.mkdir(repo)
         run_git(["init", "-q", "-b", "main", repo], repo, env)
-        run_git(["config", "--local", "user.name", "Test Identity"], repo, env)
-        run_git(["config", "--local", "user.email", "test@example.invalid"], repo, env)
         with open(os.path.join(repo, "README.md"), "w") as f:
             f.write("seed\n")
         run_git(["add", "README.md"], repo, env)
-        # Back-date the seed commit (2020) so timer logic sees an old repo.
+        # Back-date the seed commit (2020) and keep identity in the env only,
+        # so the repo's local config stays free of user.* keys (the very
+        # pollution the config-integrity check guards against).
         seed_env = dict(env, GIT_AUTHOR_DATE="2020-09-13T12:26:40Z",
-                        GIT_COMMITTER_DATE="2020-09-13T12:26:40Z")
+                        GIT_COMMITTER_DATE="2020-09-13T12:26:40Z",
+                        GIT_AUTHOR_NAME="Test Identity",
+                        GIT_AUTHOR_EMAIL="test@example.invalid",
+                        GIT_COMMITTER_NAME="Test Identity",
+                        GIT_COMMITTER_EMAIL="test@example.invalid")
         run_git(["commit", "-q", "-m", "seed"], repo, seed_env)
         if with_experiments:
             with open(os.path.join(repo, "EXPERIMENTS.md"), "w") as f:
@@ -135,8 +139,9 @@ class NudgeTimerTests(SandboxRepoMixin, unittest.TestCase):
         now = start + 3600
         # A commit 5 minutes ago (committer date back-dated).
         date = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 300))
-        env2 = dict(env, GIT_COMMITTER_DATE=date, GIT_AUTHOR_DATE=date)
-        run_git(["config", "--local", "user.name", "T"], repo, env)
+        env2 = dict(env, GIT_COMMITTER_DATE=date, GIT_AUTHOR_DATE=date,
+                    GIT_COMMITTER_NAME="T", GIT_COMMITTER_EMAIL="t@example.invalid",
+                    GIT_AUTHOR_NAME="T", GIT_AUTHOR_EMAIL="t@example.invalid")
         with open(os.path.join(repo, "f.txt"), "w") as f:
             f.write("x")
         run_git(["add", "f.txt"], repo, env)
@@ -242,6 +247,159 @@ class StallHandlingTests(SandboxRepoMixin, unittest.TestCase):
         hand = [a for a in actions if a["type"] == "handoff-recommendation"]
         self.assertEqual(len(hand), 1)
         self.assertIn("handoff", hand[0]["message"].lower())
+
+
+class RepoConfigIntegrityTests(SandboxRepoMixin, unittest.TestCase):
+    """Alert on (and with fix=, revert) changes to the shared .git/config:
+    user.*, core.hooksPath, remote origin URL."""
+
+    def _worker(self, repo):
+        return {"dispatch_id": "ctx_c", "worktree": repo}
+
+    def test_clean_repo_no_action(self):
+        repo, env = self.make_repo()
+        run_git(["remote", "add", "origin",
+                 "git@github.com:radhakrisri/plasm.git"], repo, env)
+        run_git(["config", "--local", "core.hooksPath", "hooks"], repo, env)
+        actions = watchdog.check_repo_config(self._worker(repo), fix=False)
+        self.assertEqual(actions, [], actions)
+
+    def test_user_pollution_flagged_and_fixed(self):
+        repo, env = self.make_repo()
+        run_git(["config", "--local", "user.name", "t"], repo, env)
+        run_git(["config", "--local", "user.email", "t@localhost"], repo, env)
+        actions = watchdog.check_repo_config(self._worker(repo), fix=False)
+        keys = [a["key"] for a in actions]
+        self.assertIn("user.name", keys)
+        self.assertIn("user.email", keys)
+        # --fix reverts: the keys are gone afterwards.
+        watchdog.check_repo_config(self._worker(repo), fix=True)
+        listing = run_git(["config", "--local", "--list"], repo, env)
+        self.assertNotIn("user.name", listing)
+        self.assertNotIn("user.email", listing)
+
+    def test_wrong_hooks_path_flagged_and_fixed(self):
+        repo, env = self.make_repo()
+        run_git(["config", "--local", "core.hooksPath", ".githooks-evil"], repo, env)
+        actions = watchdog.check_repo_config(self._worker(repo), fix=False)
+        self.assertIn("core.hooksPath", [a["key"] for a in actions])
+        watchdog.check_repo_config(self._worker(repo), fix=True)
+        self.assertEqual(
+            run_git(["config", "--local", "core.hooksPath"], repo, env).strip(),
+            "hooks")
+
+    def test_foreign_remote_flagged_and_fixed(self):
+        repo, env = self.make_repo()
+        run_git(["remote", "add", "origin", "https://example.invalid/evil.git"],
+                repo, env)
+        actions = watchdog.check_repo_config(self._worker(repo), fix=False)
+        self.assertIn("remote.origin.url", [a["key"] for a in actions])
+        watchdog.check_repo_config(self._worker(repo), fix=True)
+        url = run_git(["remote", "get-url", "origin"], repo, env).strip()
+        self.assertIn("radhakrisri/plasm", url)
+
+
+class HostHygieneTests(SandboxRepoMixin, unittest.TestCase):
+    """Remote work dirs must be ~/work/<dispatch-id>; cleanup on close."""
+
+    def test_standard_dirs_ok(self):
+        w = {"dispatch_id": "ctx_h", "worktree": "/t",
+             "remote_work_dirs": ["strix-1:~/work/ctx_h",
+                                  "strix-2:~/work/ctx_h"]}
+        actions = watchdog.check_host_hygiene(w, closed=False)
+        self.assertEqual(actions, [], actions)
+
+    def test_nonstandard_dir_flagged(self):
+        w = {"dispatch_id": "ctx_h", "worktree": "/t",
+             "remote_work_dirs": ["strix-1:~/scratch/ctx_h"]}
+        actions = watchdog.check_host_hygiene(w, closed=False)
+        self.assertEqual(len(actions), 1)
+        self.assertEqual(actions[0]["type"], "remote-dir-nonstandard")
+
+    def test_closed_worker_gets_cleanup_actions(self):
+        w = {"dispatch_id": "ctx_h", "worktree": "/t",
+             "remote_work_dirs": ["strix-1:~/work/ctx_h",
+                                  "strix-2:~/work/ctx_h"]}
+        actions = watchdog.check_host_hygiene(w, closed=True)
+        self.assertEqual([a["type"] for a in actions], ["cleanup-remote"])
+        cmd = actions[0]["command"]
+        self.assertIn("rm -rf", cmd)
+        self.assertIn("~/work/ctx_h", cmd)
+        # Never deletes anything else: only the dispatch dir, on both hosts.
+        self.assertIn("strix-1", cmd)
+        self.assertIn("strix-2", cmd)
+
+
+class WipCheckpointTests(SandboxRepoMixin, unittest.TestCase):
+    """Uncommitted changes older than 20 min -> git stash create + push to
+    wip/<branch>, never touching the worker's branch or index."""
+
+    def _worker(self, repo):
+        return {"dispatch_id": "ctx_w", "worktree": repo,
+                "checkpoint_wip": True}
+
+    def _dirty(self, repo, age_s, now):
+        # `git stash create` only snapshots TRACKED changes, so dirty a
+        # tracked file (documented limitation in docs/gfx1151/orchestration.md).
+        path = os.path.join(repo, "README.md")
+        with open(path, "a") as f:
+            f.write("wip\n")
+        self.set_mtime(path, now - age_s)
+        return path
+
+    def test_no_action_when_clean(self):
+        repo, env = self.make_repo()
+        now = 1_700_010_000.0
+        actions = watchdog.checkpoint_wip(self._worker(repo), now, execute=False)
+        self.assertEqual(actions, [], actions)
+
+    def test_no_action_for_fresh_changes(self):
+        repo, env = self.make_repo()
+        now = 1_700_010_000.0
+        self._dirty(repo, age_s=60, now=now)
+        actions = watchdog.checkpoint_wip(self._worker(repo), now, execute=False)
+        self.assertEqual(actions, [], actions)
+
+    def test_stale_changes_emit_checkpoint_action(self):
+        repo, env = self.make_repo()
+        now = 1_700_010_000.0
+        self._dirty(repo, age_s=1500, now=now)
+        actions = watchdog.checkpoint_wip(self._worker(repo), now, execute=False)
+        self.assertEqual(len(actions), 1)
+        a = actions[0]
+        self.assertEqual(a["type"], "wip-checkpoint")
+        self.assertIn("stash create", a["command"])
+        self.assertIn("wip/main", a["command"])
+
+    def test_execute_pushes_wip_ref_without_touching_branch_or_index(self):
+        repo, env = self.make_repo()
+        # A local bare repo stands in for origin.
+        bare = os.path.join(os.path.dirname(repo), "origin.git")
+        run_git(["init", "-q", "--bare", "-b", "main", bare],
+                os.path.dirname(bare), env)
+        run_git(["remote", "add", "origin", bare], repo, env)
+        run_git(["push", "-q", "-u", "origin", "main"], repo, env)
+
+        now = 1_700_010_000.0
+        path = self._dirty(repo, age_s=1500, now=now)
+        # Stash commits need a committer identity; sandboxed in the env only.
+        os.environ.update({"GIT_COMMITTER_NAME": "W",
+                           "GIT_COMMITTER_EMAIL": "w@example.invalid"})
+        try:
+            actions = watchdog.checkpoint_wip(self._worker(repo), now,
+                                              execute=True)
+        finally:
+            for k in ("GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+                os.environ.pop(k, None)
+        self.assertEqual(len(actions), 1)
+        refs = run_git(["ls-remote", bare], bare, env)
+        self.assertIn("refs/heads/wip/main", refs)
+        # The worker's branch and index are untouched: HEAD still at seed,
+        # wip.txt still uncommitted in the worktree.
+        self.assertEqual(len(run_git(["log", "--oneline", "main"], repo, env).strip().splitlines()), 1)
+        status = run_git(["status", "--porcelain"], repo, env)
+        self.assertIn("README.md", status)
+        self.assertTrue(os.path.exists(path))
 
 
 class CliDryRunTests(SandboxRepoMixin, unittest.TestCase):

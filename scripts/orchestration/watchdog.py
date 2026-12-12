@@ -35,13 +35,24 @@ hygiene and the WIP checkpoint):
     session failure); after 2 session failures -> handoff-recommendation.
   * experiment-log-missing / experiment-log-stale: no EXPERIMENTS.md entry
     for >=20 min (or the file does not exist).
+  * config-violation: the shared .git/config gained user.* keys, a
+    core.hooksPath other than `hooks`, or a foreign origin remote
+    (--fix-config reverts them).
+  * remote-dir-nonstandard: a worker's remote work dir is not
+    ~/work/<dispatch-id>; closed workers get a cleanup-remote action.
+  * wip-checkpoint: uncommitted changes older than 20 min -> `git stash
+    create` + push to wip/<branch> (never touches the worker's branch or
+    index).
 
 Usage:
     watchdog.py --registry workers.json [--now EPOCH]
+                [--fix-config] [--checkpoint-execute] [--cleanup-execute]
+                [--close DISPATCH_ID] [--expected-origin URL]
 
-Test isolation: this script only ever READS worker worktrees; it never writes
-git config. Tests use temporary repos with HOME/GIT_CONFIG_GLOBAL/
-GIT_CONFIG_NOSYSTEM set in the subprocess env.
+Test isolation: this script only ever writes git config or pushes wip/* refs
+when explicitly asked (--fix-config / --checkpoint-execute /
+--cleanup-execute); the default is a pure dry-run. Tests use temporary repos
+with HOME/GIT_CONFIG_GLOBAL/GIT_CONFIG_NOSYSTEM set in the subprocess env.
 """
 
 import argparse
@@ -56,6 +67,9 @@ NUDGE_COMMIT_AFTER = 30 * 60
 NUDGE_PROGRESS_AFTER = 60 * 60
 EXPERIMENT_STALE_AFTER = 20 * 60
 HANDOFF_AFTER_SESSION_FAILURES = 2
+WIP_STALE_AFTER = 20 * 60
+EXPECTED_ORIGIN = "https://github.com/radhakrisri/plasm"
+EXPECTED_HOOKS_PATH = "hooks"
 
 
 # --------------------------------------------------------------------------
@@ -178,6 +192,188 @@ def evaluate(worker, now):
 
 
 # --------------------------------------------------------------------------
+# milestone 2: repo-config integrity, host hygiene, WIP checkpoint
+# --------------------------------------------------------------------------
+
+def _local_config(worktree):
+    """Parse `git config --local --list` into a dict; {} if unavailable."""
+    if not worktree or not os.path.isdir(worktree):
+        return {}
+    proc = _git(["config", "--local", "--list"], worktree)
+    if proc.returncode != 0:
+        return {}
+    cfg = {}
+    for line in proc.stdout.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            cfg[key] = value
+    return cfg
+
+
+def _same_repo_url(a, b):
+    """True if two URLs name the same GitHub repo (https vs ssh, .git)."""
+    def norm(url):
+        url = url.strip().rstrip("/")
+        if url.endswith(".git"):
+            url = url[:-4]
+        for prefix in ("https://github.com/", "http://github.com/",
+                       "git@github.com:"):
+            if url.startswith(prefix):
+                return url[len(prefix):].lower()
+        return url.lower()
+    return norm(a) == norm(b)
+
+
+def check_repo_config(worker, expected_origin=EXPECTED_ORIGIN, fix=False):
+    """Alert on (and optionally revert) pollution of the shared .git/config.
+
+    Violations: any user.* key (test-polluted identities), core.hooksPath
+    other than `hooks`, and an origin remote that is not the fork.
+    """
+    dispatch_id = worker.get("dispatch_id", "?")
+    worktree = worker.get("worktree")
+    cfg = _local_config(worktree)
+    actions = []
+
+    def violation(key, message, fix_args=None):
+        actions.append({
+            "type": "config-violation", "dispatch_id": dispatch_id,
+            "severity": "warn", "key": key, "message": message,
+            "command": ("git -C %s config --local %s"
+                        % (worktree, " ".join(fix_args))) if fix_args else None,
+        })
+        if fix and fix_args:
+            _git(["config", "--local"] + fix_args, worktree)
+
+    for key in sorted(cfg):
+        if key.startswith("user."):
+            violation(key, "shared config has %s=%r (test pollution?); "
+                      "worker commits must use the repo owner identity"
+                      % (key, cfg[key]),
+                      ["--unset-all", key])
+    hooks_path = cfg.get("core.hookspath")  # git --list lowercases keys
+    if hooks_path is not None and hooks_path != EXPECTED_HOOKS_PATH:
+        violation("core.hooksPath",
+                  "core.hooksPath=%r; the guardrail hooks live in %s/"
+                  % (hooks_path, EXPECTED_HOOKS_PATH),
+                  ["core.hooksPath", EXPECTED_HOOKS_PATH])
+    origin = cfg.get("remote.origin.url")
+    if origin is None:
+        violation("remote.origin.url", "origin remote is missing", None)
+    elif not _same_repo_url(origin, expected_origin):
+        violation("remote.origin.url",
+                  "origin points at %r, expected the fork %r"
+                  % (origin, expected_origin),
+                  ["remote.origin.url", expected_origin])
+    return actions
+
+
+def check_host_hygiene(worker, closed=False):
+    """Remote work dirs must be ~/work/<dispatch-id>; on close, emit the
+    cleanup command (dry-run: the coordinator executes it)."""
+    dispatch_id = worker.get("dispatch_id", "?")
+    dirs = worker.get("remote_work_dirs") or []
+    expected_path = "~/work/%s" % dispatch_id
+    actions = []
+    if not closed:
+        for d in dirs:
+            host, _, path = d.partition(":")
+            if path != expected_path:
+                actions.append({
+                    "type": "remote-dir-nonstandard", "dispatch_id": dispatch_id,
+                    "severity": "warn",
+                    "message": "remote dir %s should be %s:%s"
+                               % (d, host, expected_path),
+                })
+        return actions
+    hosts = []
+    for d in dirs:
+        host = d.partition(":")[0]
+        if host and host not in hosts:
+            hosts.append(host)
+    if not hosts:
+        return []
+    cmd = " ; ".join("ssh %s 'rm -rf %s'" % (h, expected_path) for h in hosts)
+    actions.append({
+        "type": "cleanup-remote", "dispatch_id": dispatch_id,
+        "severity": "info", "command": cmd,
+        "message": "task closed: delete remote work dirs on task close",
+    })
+    return actions
+
+
+def _dirty_file_newest_mtime(worktree):
+    """Newest mtime among the worktree's uncommitted changes (files)."""
+    proc = _git(["status", "--porcelain"], worktree)
+    if proc.returncode != 0:
+        return None
+    paths = []
+    for line in proc.stdout.splitlines():
+        entry = line[3:].strip()
+        if " -> " in entry:  # rename: take the destination
+            entry = entry.split(" -> ", 1)[1]
+        entry = entry.strip('"')
+        if entry:
+            paths.append(os.path.join(worktree, entry))
+    newest = None
+    for p in paths:
+        candidates = []
+        if os.path.isdir(p) and not os.path.islink(p):
+            for root, _dirs, files in os.walk(p):
+                candidates.extend(os.path.join(root, f) for f in files)
+        else:
+            candidates.append(p)
+        for c in candidates:
+            try:
+                m = os.path.getmtime(c)
+            except OSError:
+                continue
+            if newest is None or m > newest:
+                newest = m
+    return newest
+
+
+def checkpoint_wip(worker, now, execute=False):
+    """If the worktree has uncommitted changes older than 20 min, checkpoint
+    them: `git stash create` + push the stash commit to wip/<branch>. This
+    never touches the worker's branch, index or working tree."""
+    dispatch_id = worker.get("dispatch_id", "?")
+    worktree = worker.get("worktree")
+    if not worker.get("checkpoint_wip"):
+        return []
+    if not worktree or not os.path.isdir(worktree):
+        return []
+    newest = _dirty_file_newest_mtime(worktree)
+    if newest is None or now - newest < WIP_STALE_AFTER:
+        return []
+    branch_proc = _git(["branch", "--show-current"], worktree)
+    branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else ""
+    if not branch:
+        return []
+    wip_ref = "refs/heads/wip/%s" % branch
+    command = ('stash=$(git -C %s stash create) && [ -n "$stash" ] && '
+               'git -C %s push origin "$stash:%s"' % (worktree, worktree, wip_ref))
+    action = {
+        "type": "wip-checkpoint", "dispatch_id": dispatch_id,
+        "severity": "info", "command": command,
+        "message": "uncommitted changes older than %d min; checkpointing "
+                   "to wip ref %s" % (WIP_STALE_AFTER // 60, wip_ref),
+    }
+    if execute:
+        stash = _git(["stash", "create"], worktree)
+        sha = stash.stdout.strip() if stash.returncode == 0 else ""
+        if sha:
+            push = _git(["push", "origin", "%s:%s" % (sha, wip_ref)], worktree)
+            action["executed"] = push.returncode == 0
+            if push.returncode != 0:
+                action["error"] = push.stderr.strip()
+        else:
+            action["executed"] = False
+            action["error"] = "git stash create produced nothing"
+    return [action]
+
+
+# --------------------------------------------------------------------------
 # registry + CLI
 # --------------------------------------------------------------------------
 
@@ -202,6 +398,16 @@ def main(argv=None):
     ap.add_argument("--registry", required=True, help="path to workers.json")
     ap.add_argument("--now", type=float, default=None,
                     help="override current epoch (for tests)")
+    ap.add_argument("--fix-config", action="store_true",
+                    help="revert shared-config violations instead of alerting")
+    ap.add_argument("--checkpoint-execute", action="store_true",
+                    help="actually run WIP checkpoints (stash create + push)")
+    ap.add_argument("--cleanup-execute", action="store_true",
+                    help="actually run remote-dir cleanup for closed workers")
+    ap.add_argument("--close", action="append", default=[],
+                    metavar="DISPATCH_ID",
+                    help="treat this dispatch as closed (cleanup its remote dirs)")
+    ap.add_argument("--expected-origin", default=EXPECTED_ORIGIN)
     args = ap.parse_args(argv)
 
     now = args.now if args.now is not None else time.time()
@@ -209,12 +415,29 @@ def main(argv=None):
         registry = json.load(f)
 
     actions = []
+    closed = set(args.close)
     for worker in parse_registry(registry):
-        if worker.get("state") == "closed":
+        dispatch_id = worker.get("dispatch_id")
+        is_closed = worker.get("state") == "closed" or dispatch_id in closed
+        hygiene = check_host_hygiene(worker, closed=is_closed)
+        actions.extend(hygiene)
+        if is_closed:
+            if args.cleanup_execute:
+                for a in hygiene:
+                    if a["type"] == "cleanup-remote":
+                        subprocess.run(a["command"], shell=True, check=False)
             continue
+        actions.extend(check_repo_config(worker,
+                                         expected_origin=args.expected_origin,
+                                         fix=args.fix_config))
+        actions.extend(checkpoint_wip(worker, now,
+                                      execute=args.checkpoint_execute))
         actions.extend(evaluate(worker, now))
 
-    json.dump({"generated_at": now, "dry_run": True, "actions": actions},
+    json.dump({"generated_at": now,
+               "dry_run": not (args.fix_config or args.checkpoint_execute
+                               or args.cleanup_execute),
+               "actions": actions},
               sys.stdout, indent=2)
     sys.stdout.write("\n")
     return 0
