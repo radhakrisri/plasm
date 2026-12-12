@@ -79,6 +79,28 @@ def llvm_mc_bytes(asm_line: str) -> bytes:
     return bytes(int(b, 16) for b in re.findall(r"0x[0-9a-fA-F]{2}", m.group(1)))
 
 
+def llvm_mc_seq_bytes(asm_lines) -> bytes:
+    """Assemble a sequence of instructions and return all encoding bytes
+    concatenated (one encoding per input line, in order)."""
+    llvm_mc = resolve_llvm_mc()
+    proc = subprocess.run(
+        [llvm_mc, f"--triple={TRIPLE}", f"--mcpu={MCPU}", "-show-encoding"],
+        input="\n".join(asm_lines) + "\n", capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"llvm-mc failed for:\n{chr(10).join(asm_lines)}"
+            f"\n--- stderr ---\n{proc.stderr}")
+    matches = _ENC_RE.findall(proc.stdout)
+    if len(matches) != len(asm_lines):
+        raise AssertionError(
+            f"llvm-mc produced {len(matches)} encodings for "
+            f"{len(asm_lines)} instructions:\n{proc.stdout}")
+    return b"".join(
+        bytes(int(b, 16) for b in re.findall(r"0x[0-9a-fA-F]{2}", m))
+        for m in matches)
+
+
 @unittest.skipUnless(toolchain_available(),
                      "nasm or llvm-mc not available (set LLVM_MC to override)")
 class TestRdna35Gfx11Encodings(unittest.TestCase):
@@ -317,6 +339,68 @@ class TestRdna35Gfx11Encodings(unittest.TestCase):
         for nasm_call, llvm_src in cases:
             with self.subTest(case=nasm_call):
                 self.check(nasm_call, llvm_src)
+
+    # --- DPP ops (design 6.1, copy-promoted from gfx12: byte-identical) ----
+    # v_mov_b32_dpp with quad_perm / row modifiers — the forms the wave32
+    # reduction path needs. The 16-bit DPP control word occupies dw1[23:8];
+    # the row/bank masks (4 bits each) live in dw1[31:24] as
+    # (row_mask << 4) | bank_mask, and the macros hardcode row_mask:0xf
+    # bank_mask:0xf (the 0xFF base) exactly like the gfx12 R4 macro. The
+    # named DPP_* constants make the reduction path readable; their bit
+    # layouts were derived by probing llvm-mc and agree between Ubuntu LLVM
+    # 21 (CI) and ROCm LLVM 24 (strix hosts) on every case below.
+    #   quad_perm:[p0,p1,p2,p3] -> p0 | p1<<2 | p2<<4 | p3<<6   (dw1[15:8]=0)
+    #   row_shl/shr/ror/xmask:n -> 0x0100 | op<<4 | n, op: shl=0 shr=1
+    #   ror=2 xmask=6 (n = 1..3, or the xmask value 1/2/4/8)
+    # Note llvm-mc only parses row_mask/bank_mask when a row modifier is
+    # present, and only with values it accepts; the wave32 forms all use
+    # row_mask:0xf bank_mask:0xf.
+    def test_v_mov_b32_dpp(self):
+        cases = (
+            ("R4_V_MOV_B32_DPP 1, 2, DPP_QUAD_PERM(1,0,3,2)",
+             "v_mov_b32_dpp v1, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf"),
+            ("R4_V_MOV_B32_DPP 3, 4, DPP_QUAD_PERM(2,3,0,1)",
+             "v_mov_b32_dpp v3, v4 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf"),
+            ("R4_V_MOV_B32_DPP 5, 6, DPP_ROW_XMASK(4)",
+             "v_mov_b32_dpp v5, v6 row_xmask:4 row_mask:0xf bank_mask:0xf"),
+            ("R4_V_MOV_B32_DPP 7, 8, DPP_ROW_XMASK(8)",
+             "v_mov_b32_dpp v7, v8 row_xmask:8 row_mask:0xf bank_mask:0xf"),
+            ("R4_V_MOV_B32_DPP 10, 11, DPP_ROW_SHL(1)",
+             "v_mov_b32_dpp v10, v11 row_shl:1 row_mask:0xf bank_mask:0xf"),
+            ("R4_V_MOV_B32_DPP 12, 13, DPP_ROW_SHR(2)",
+             "v_mov_b32_dpp v12, v13 row_shr:2 row_mask:0xf bank_mask:0xf"),
+            ("R4_V_MOV_B32_DPP 14, 15, DPP_ROW_ROR(3)",
+             "v_mov_b32_dpp v14, v15 row_ror:3 row_mask:0xf bank_mask:0xf"),
+            ("R4_V_MOV_B32_DPP 255, 254, DPP_QUAD_PERM(3,2,1,0)",
+             "v_mov_b32_dpp v255, v254 quad_perm:[3,2,1,0] row_mask:0xf bank_mask:0xf"),
+            ("R4_V_MOV_B32_DPP 0, 1, DPP_QUAD_PERM(0,0,0,0)",
+             "v_mov_b32_dpp v0, v1 quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf"),
+        )
+        for nasm_call, llvm_src in cases:
+            with self.subTest(case=nasm_call):
+                self.check(nasm_call, llvm_src)
+
+    # --- wave32 reduction sequence (R4_WAVE32_SUM_F32) ----------------------
+    # The whole butterfly + bpermute reduction byte-for-byte against the
+    # llvm-mc sequence. This also pins that the named DPP_* constants
+    # produce exactly the bytes of the raw ctrl words (0x00B1, 0x004E,
+    # 0x0164, 0x0168) they replace in the macro body.
+    def test_wave32_sum_f32_sequence(self):
+        llvm_src = (
+            "v_add_f32_dpp v0, v0, v0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n"
+            "v_add_f32_dpp v0, v0, v0 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf\n"
+            "v_add_f32_dpp v0, v0, v0 row_xmask:4 row_mask:0xf bank_mask:0xf\n"
+            "v_add_f32_dpp v0, v0, v0 row_xmask:8 row_mask:0xf bank_mask:0xf\n"
+            "v_mov_b32_e32 v1, 64\n"
+            "ds_bpermute_b32 v1, v1, v0\n"
+            "s_waitcnt lgkmcnt(0)\n"
+            "v_add_f32_e32 v0, v0, v1"
+        )
+        self.assertEqual(
+            nasm_assemble("    R4_WAVE32_SUM_F32 0, 1\n"),
+            llvm_mc_seq_bytes(llvm_src.splitlines()),
+            msg="R4_WAVE32_SUM_F32 0, 1 != llvm-mc wave32 reduction sequence",
+        )
 
     # --- WMMA iu8 / iu4 (design 6.2, isa-delta 4.9) ------------------------
     # gfx1151 WMMA fragment layout differs from gfx12: iu8 uses 4-VGPR A/B

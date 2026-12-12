@@ -387,6 +387,36 @@
 %endmacro
 
 
+; --- DPP modifier control words (design 6.1 "DPP ops") ----------------------
+; The 16-bit DPP control word occupies dw1[23:8] of the DPP instructions;
+; the row/bank masks (4 bits each) live in dw1[31:24] as
+; (row_mask << 4) | bank_mask, and the R4_* DPP macros below hardcode
+; row_mask:0xf bank_mask:0xf (the 0xFF base). Layouts derived by probing
+; llvm-mc gfx1151; Ubuntu LLVM 21 (CI) and ROCm LLVM 24 (strix hosts)
+; agree on every form, and the golden tests pin them.
+;   quad_perm:[p0,p1,p2,p3] -> p0 | p1<<2 | p2<<4 | p3<<6  (dw1[15:8] = 0)
+;   row_shl/shr/ror/xmask:n -> 0x0100 | op<<4 | n with
+;   op: shl=0, shr=1, ror=2, xmask=6; n = 1..3 (shifts) or 1/2/4/8 (xmask)
+; Note: llvm-mc only parses row_mask/bank_mask together with a row
+; modifier; the wave32 reduction forms all use row_mask:0xf bank_mask:0xf.
+%define DPP_QUAD_PERM(p0,p1,p2,p3) \
+    (((p0) & 3) | (((p1) & 3) << 2) | (((p2) & 3) << 4) | (((p3) & 3) << 6))
+%define DPP_ROW_SHL(n)   (0x0100 | ((n) & 0xF))   ; n = 1..3
+%define DPP_ROW_SHR(n)   (0x0110 | ((n) & 0xF))   ; n = 1..3
+%define DPP_ROW_ROR(n)   (0x0120 | ((n) & 0xF))   ; n = 1..3
+%define DPP_ROW_XMASK(m) (0x0160 | ((m) & 0xF))   ; m = 1, 2, 4, 8
+
+
+; v_mov_b32_dpp (copy-promoted from gfx12: byte-identical on gfx1151,
+; docs/gfx1151/encdiff-generated.md). Pass the control word with the
+; DPP_* constants above, e.g.:
+;   R4_V_MOV_B32_DPP 1, 2, DPP_QUAD_PERM(1,0,3,2)
+%macro R4_V_MOV_B32_DPP 3           ; vdst, vsrc0, dpp_ctrl16
+    dd (0x7E0002FA | (((%1) & 0xFF) << 17))
+    dd (0xFF000000 | (((%3) & 0xFFFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+
 %macro R4_V_ADD_F32_E32 3           ; vdst, src0, vsrc1 (op=0x03)
     dd ((0x03 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
 %endmacro
@@ -626,10 +656,10 @@
 ; gfx12-specific piece was s_wait_dscnt, remapped to s_waitcnt lgkmcnt (gfx11
 ; has no separate dscnt -- DS ops increment lgkmcnt).  See isa-delta.md S4.
 %macro R4_WAVE32_SUM_F32 2          ; vdst, vtmp
-    R4_V_ADD_F32_DPP     %1, %1, %1, 0x00B1         ; quad_perm:[1,0,3,2] (xor 1)
-    R4_V_ADD_F32_DPP     %1, %1, %1, 0x004E         ; quad_perm:[2,3,0,1] (xor 2)
-    R4_V_ADD_F32_DPP     %1, %1, %1, 0x0164         ; row_xmask:4         (xor 4)
-    R4_V_ADD_F32_DPP     %1, %1, %1, 0x0168         ; row_xmask:8         (xor 8)
+    R4_V_ADD_F32_DPP     %1, %1, %1, DPP_QUAD_PERM(1,0,3,2)  ; xor 1
+    R4_V_ADD_F32_DPP     %1, %1, %1, DPP_QUAD_PERM(2,3,0,1)  ; xor 2
+    R4_V_ADD_F32_DPP     %1, %1, %1, DPP_ROW_XMASK(4)        ; xor 4
+    R4_V_ADD_F32_DPP     %1, %1, %1, DPP_ROW_XMASK(8)        ; xor 8
     R4_V_MOV_B32_E32     %2, R_IMM(64)              ; lane 16 * 4 = 64
     R4_DS_BPERMUTE_B32   %2, %2, %1                 ; lane 0 reads lane 16
     R11_S_WAITCNT_LGKM   0                  ; gfx11: DS folds into lgkmcnt (no dscnt)
