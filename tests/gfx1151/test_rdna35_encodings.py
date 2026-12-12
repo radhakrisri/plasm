@@ -235,6 +235,21 @@ class TestRdna35Gfx11Encodings(unittest.TestCase):
              "global_store_b32 v6, v1, s[2:3]"),
             ("R11_GLOBAL_STORE_SADDR_B32 255, 254, 104",
              "global_store_b32 v255, v254, s[104:105]"),
+            # 4-arg offset form (optional 4th operand, default 0): one base
+            # pointer addressing a fixed sub-row.  The QK-norm+RoPE kernel
+            # loads the gate half at +1024 and stores the rotated y1 half at
+            # +128 through a single saddr base.  3-arg call sites are pinned
+            # above and must stay byte-identical (off defaults to 0).
+            ("R11_GLOBAL_LOAD_SADDR_B32 3, 1, 8, 1024",
+             "global_load_b32 v3, v1, s[8:9] offset:1024"),
+            ("R11_GLOBAL_LOAD_SADDR_B32 5, 6, 4, 0",
+             "global_load_b32 v5, v6, s[4:5]"),
+            ("R11_GLOBAL_LOAD_SADDR_B32 100, 200, 104, -16",
+             "global_load_b32 v100, v200, s[104:105] offset:-16"),
+            ("R11_GLOBAL_STORE_SADDR_B32 1, 13, 4, 128",
+             "global_store_b32 v1, v13, s[4:5] offset:128"),
+            ("R11_GLOBAL_STORE_SADDR_B32 6, 1, 2, 0",
+             "global_store_b32 v6, v1, s[2:3]"),
         )
         for nasm_call, llvm_src in cases:
             with self.subTest(case=nasm_call):
@@ -248,6 +263,51 @@ class TestRdna35Gfx11Encodings(unittest.TestCase):
             nasm_assemble("    R11_GLOBAL_STORE_SADDR_B32 0, 1, 0\n").hex().upper(),
             "00006ADC00010000",
         )
+
+    # --- inline float constants (copy-promoted 240..248) ---------------------
+    # Every value 240..248 is a valid gfx1151 VOP inline float constant; the
+    # whole family was verified BYTE-IDENTICAL to gfx12 with llvm-mc
+    # -show-encoding (E54) before promoting the %defines into this include.
+    # These had ZERO golden coverage on gfx11 before M3.  Note R_INV2PI is
+    # 1/(2*pi) = 0.15915494f = 0x3E22F983 (NOT 0x3F22F983 = 2/pi); the
+    # hex-bit pattern below is what llvm-mc maps onto inline constant 248.
+    def test_inline_float_constants(self):
+        cases = (
+            ("R4_V_MUL_F32_E32 9, R_F05, 9",    "v_mul_f32 v9, 0x3F000000, v9"),
+            ("R4_V_MUL_F32_E32 9, R_FN05, 9",   "v_mul_f32 v9, 0xBF000000, v9"),
+            ("R4_V_MUL_F32_E32 9, R_F1, 9",     "v_mul_f32 v9, 0x3F800000, v9"),
+            ("R4_V_MUL_F32_E32 9, R_FN1, 9",    "v_mul_f32 v9, 0xBF800000, v9"),
+            ("R4_V_MUL_F32_E32 9, R_F2, 9",     "v_mul_f32 v9, 0x40000000, v9"),
+            ("R4_V_MUL_F32_E32 9, R_FN2, 9",    "v_mul_f32 v9, 0xC0000000, v9"),
+            ("R4_V_MUL_F32_E32 9, R_F4, 9",     "v_mul_f32 v9, 0x40800000, v9"),
+            ("R4_V_MUL_F32_E32 9, R_FN4, 9",    "v_mul_f32 v9, 0xC0800000, v9"),
+            ("R4_V_MUL_F32_E32 9, R_INV2PI, 9", "v_mul_f32 v9, 0x3E22F983, v9"),
+            # same constants on the add form (different opcode, same src0)
+            ("R4_V_ADD_F32_E32 7, R_INV2PI, 7", "v_add_f32 v7, 0x3E22F983, v7"),
+        )
+        for nasm_call, llvm_src in cases:
+            with self.subTest(case=nasm_call):
+                self.check(nasm_call, llvm_src)
+
+    # --- v_add_f32 / v_mul_f32 literal form (R4_V_*_F32_LIT) ----------------
+    # The LIT macros take a full 32-bit immediate as a trailing dword; src0
+    # = 0xFF selects the literal (non-inline-constant) encoding.  llvm-mc is
+    # forced onto the same path for any value that is NOT one of the 240..248
+    # inline constants, so these values are deliberately outside that set.
+    # Previously had ZERO golden coverage on gfx11 (the "opcode 4 vs 3" bug
+    # scare was a hand-decode error - E53 assembled these and diffed against
+    # llvm-mc: byte-identical).
+    def test_v_f32_lit(self):
+        cases = (
+            ("R4_V_ADD_F32_LIT 7, 0x358637BD, 7",  "v_add_f32 v7, 0x358637BD, v7"),
+            ("R4_V_ADD_F32_LIT 0, 0x41200000, 0",  "v_add_f32 v0, 0x41200000, v0"),
+            ("R4_V_MUL_F32_LIT 9, 0x3F4CCCCD, 9",  "v_mul_f32 v9, 0x3F4CCCCD, v9"),
+            ("R4_V_MUL_F32_LIT 9, 0xC1200000, 9",  "v_mul_f32 v9, 0xC1200000, v9"),
+            ("R4_V_MUL_F32_LIT 255, 0x358637BD, 254", "v_mul_f32 v255, 0x358637BD, v254"),
+        )
+        for nasm_call, llvm_src in cases:
+            with self.subTest(case=nasm_call):
+                self.check(nasm_call, llvm_src)
 
     # --- SMEM scalar loads (classic SMECMD, isa-delta 4.5) ------------------
     # gfx1151 SMEM: dw0 = 0xF4000000 | (sdst<<6) | (sbase>>1) | (width<<16),

@@ -236,8 +236,13 @@
     _R11_GLOAD_SADDR %1, %2, %3, 0, 0x4A
 %endmacro
 
-%macro R11_GLOBAL_LOAD_SADDR_B32 3
-    _R11_GLOAD_SADDR %1, %2, %3, 0, 0x52
+; global_load_b32 vdst, voffset, s[saddr:saddr+1] [, offset:off]
+; The optional 4th argument is the 13-bit signed byte offset (default 0), so a
+; single base pointer can address fixed sub-rows - e.g. the QK-norm+RoPE gate
+; half at +1024 within a 512-float row.  3-arg call sites are unchanged
+; (off defaults to 0); the 4-arg form is golden-tested against llvm-mc.
+%macro R11_GLOBAL_LOAD_SADDR_B32 3-4 0
+    _R11_GLOAD_SADDR %1, %2, %3, %4, 0x52
 %endmacro
 
 %macro R11_GLOBAL_LOAD_SADDR_B64 3   ; vdst = pair base (v[5:6] -> 5)
@@ -248,9 +253,11 @@
     _R11_GLOAD_SADDR %1, %2, %3, 0, 0x5E
 %endmacro
 
-; --- store: (voffset, vdata, saddr) - offset FIRST, data second -------------
-%macro R11_GLOBAL_STORE_SADDR_B32 3
-    _R11_GSTORE_SADDR %1, %2, %3, 0, 0x6A
+; --- store: (voffset, vdata, saddr [, off]) - offset FIRST, data second -----
+; Optional 4th argument = 13-bit signed byte offset (default 0), mirroring the
+; load above (e.g. the rotated y1 half stored at +128).
+%macro R11_GLOBAL_STORE_SADDR_B32 3-4 0
+    _R11_GSTORE_SADDR %1, %2, %3, %4, 0x6A
 %endmacro
 
 ; ============================================================================
@@ -337,6 +344,21 @@
 
 %define R_IMM(n)        (128 + (n))     ; inline int constant 0..64
 %define R_NEG(n)        (192 + (n))     ; inline neg int constant -1..-16
+; Inline float constants (copy-promoted from gfx12 rdna4_gfx12.inc).  Every
+; value was verified BYTE-IDENTICAL on gfx1151 with llvm-mc -show-encoding
+; (E54): all of `v_mul_f32 v9, <c>, v9` for c in 240..248 encode the inline
+; constant directly, so the whole family is safe to promote.  NOTE the value
+; of R_INV2PI: 1/(2*pi) = 0.15915494f = 0x3E22F983 (NOT 0x3F22F983, which is
+; 2/pi) - measured with python3 struct before promoting.
+%define R_F05           240             ; 0.5f
+%define R_FN05          241             ; -0.5f
+%define R_F1            242             ; 1.0f
+%define R_FN1           243             ; -1.0f
+%define R_F2            244             ; 2.0f
+%define R_FN2           245             ; -2.0f
+%define R_F4            246             ; 4.0f
+%define R_FN4           247             ; -4.0f
+%define R_INV2PI        248             ; 1.0 / (2*pi) = 0.15915494f = 0x3E22F983
 %define R_VSRC(v)       (256 + (v))     ; VGPR as 9-bit VOP src operand
 
 %macro R4_DS_BPERMUTE_B32 3         ; vdst, vaddr (lane*4), vdata
