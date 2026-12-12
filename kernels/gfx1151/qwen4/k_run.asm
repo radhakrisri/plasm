@@ -221,6 +221,9 @@ _start:
     mov rsi, rbx
     add rsi, [copied]
     pop rdx
+    mov r10, [copied]           ; file offset: pread64's 4th arg is r10 and
+                                ; kfd_init leaves r10=1 (MAP_SHARED) behind -
+                                ; without this the copy lands 1 byte shifted
     syscall
     test rax, rax
     jle .e_read
