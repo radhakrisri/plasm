@@ -73,6 +73,28 @@ class CheckIdentityScriptTests(SandboxRepoMixin, unittest.TestCase):
         proc = self.run_check(repo, env)
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
 
+    def test_tracked_allowlist_has_only_public_noreply(self):
+        # The repo is public: personal emails must not live in tracked files.
+        with open(os.path.join(HOOKS_DIR, "allowed_emails")) as f:
+            entries = [l.split("#", 1)[0].strip() for l in f]
+        entries = [e for e in entries if e]
+        self.assertTrue(entries)
+        for e in entries:
+            self.assertTrue(e.endswith("@users.noreply.github.com"), e)
+
+    def test_local_untracked_allowlist(self):
+        # Extra identities come from <git-common-dir>/info/allowed_emails.
+        repo, env = self.make_repo()
+        info = os.path.join(repo, ".git", "info")
+        os.makedirs(info, exist_ok=True)
+        with open(os.path.join(info, "allowed_emails"), "w") as f:
+            f.write("# local\nlocal@example.invalid\n")
+        proc = self.run_check(repo, identity_env("L", "local@example.invalid"))
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        # the tracked owner identity is still allowed alongside it
+        proc = self.run_check(repo, identity_env("R", OWNER_EMAIL))
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+
     def test_missing_identity_fails(self):
         repo, _env = self.make_repo()
         env = sandbox_env(os.path.join(os.path.dirname(repo), "home"))

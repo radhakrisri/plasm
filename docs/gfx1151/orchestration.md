@@ -79,7 +79,9 @@ of the `*-execute`/`--fix-config` flags the run is a pure dry-run.
 
 - `hooks/pre-commit` + `scripts/ci/check_git_identity.py` — reject commits
   not authored by a repo owner (enable with `git config core.hooksPath
-  hooks`; the pre-push gate is unchanged).
+  hooks`; the pre-push gate is unchanged). The tracked `hooks/allowed_emails`
+  holds public noreply identities only; add a personal commit email to the
+  untracked `.git/info/allowed_emails` of your clone (shared by its worktrees).
 - `scripts/ci/no_skip_gate.py` — any skipped test under `tests/gfx1151/`
   fails the CI offline job (LLVM_MC lesson; wired into `ci.yml`).
 - `docs/gfx1151/worker-spec-template.md` — spec template v2: milestone-sized
