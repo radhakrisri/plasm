@@ -150,3 +150,108 @@ double-emits). Suspects, in order:
 Fix tokenizer.py until `python3 -m unittest tests.gfx1151.test_qwen4_engine`
 is 12/12 green, then rerun the strix-2 real-vocab round-trip over ~12
 strings (incl. multiline/punctuation) vs llama-tokenize, log as E5, commit.
+
+---
+
+## E5 — M3 resolved: the missing stage is GPT-2 byte encoding (measure, don't simulate)
+
+Coordinator directive (msg_7e09c7b3cca7 / msg_6b2ab9a93246): ground truth
+must come from running llama.cpp / the real regex on strix-2, not from
+hand-simulation. Every claim below was measured or read from the pinned
+source (`/opt/llama.cpp`, v1.1.1, inside `localhost/eval-qwen-llama:latest`).
+
+**1. Pretokenizer validated against the real regex.** The QWEN35 path uses
+a hand-written splitter (`unicode_regex_split_custom_qwen35`,
+src/unicode.cpp:766-932), so the regex string alone is not authoritative —
+but the splitter implements it. Cross-checked `pretokenize()` (stdlib
+`unicodedata` classes) against Python `regex` 2026.12.10 running the raw
+QWEN35 pattern on strix-2:
+
+    ssh strix-2 'podman run --rm --entrypoint /bin/bash \
+      localhost/eval-qwen-llama:latest -lc "pip install --break-system-packages -q regex; python3 probe.py"'
+    # 12 probes incl. "  indented   text", "don't stop", "wait — what?!",
+    # "naïve café", "end\n", "a   b", "a  !"  -> all matched (OK)
+
+One test expectation was wrong, not the code: `pretokenize("a  !")` is
+`["a", " ", " !"]` (the `" !"` comes from the D branch's optional-space
+prefix), fixed in `tests/gfx1151/test_qwen4_engine.py`.
+
+**2. Merge-rank semantics.** `load_bpe_ranks` builds the map with
+`bpe_ranks.emplace(key, i)` — first occurrence of a pair wins, rank =
+index in the GGUF merges array. Port uses `dict.setdefault`.
+
+**3. The real BPE is a queue, not the classic loop.**
+`llm_tokenizer_bpe_session::tokenize()` (llama-vocab.cpp:732-800) pops ONE
+bigram at a time from a priority queue (comparator at :270-276: rank asc,
+then left index asc) and skips stale entries (`left.n + right.n !=
+bigram.size`). Symbols are spans into the word (`text` pointer + `n`);
+a merge grows the left span (`left_symbol.n += right_symbol.n`), so the
+left symbol's current text becomes the concatenation. My first port kept
+explicit symbol text and forgot to concatenate on merge — measured
+symptom: BPE("Ġthe") fired (Ġ,t)@3, (Ġ,h)@48, (Ġ,e)@122 and collapsed to
+['Ġ']. Fixed: `ls[0] += rs[0]` on merge.
+
+**4. The missing stage: per-pretoken byte encoding.** Measured directly:
+
+    ./llama-tokenize -m <model> -f <file> --ids --no-bos
+    "\n"      -> [198]   vocab[198] = 'Ċ'  (U+010A)
+    "\t"      -> [197]   vocab[197] = 'ĉ'  (U+0109)
+    "\r"      -> [201]   vocab[201] = 'č'  (U+010D)
+    "naïve"   -> [3267, 36328, 571] = 'na' 'Ã¯' 've'   <- byte-encoded!
+    "你好 world" -> [109266, 1814], vocab[109266] = 'ä½łå¥½'
+
+Source confirms why: `escape_whitespaces = false` for ALL BPE models
+(llama-vocab.cpp:2455 — qwen4 does not re-enable it), so spaces are NOT
+escaped to a metaspace char before splitting; and the QWEN35 pre-type does
+not set `byte_encode = false` (only gemma4/sarvam/mmbert/soprano/whitespace
+do), so `unicode_regex_split(..., byte_encode=true)` runs every pretoken
+through `unicode_byte_encoding_process()` (unicode.cpp:210, 1847):
+printable bytes (0x21-0x7E, 0xA1-0xAC, 0xAE-0xFF) stay themselves, every
+other byte maps to U+0100+n in ascending byte order. That is exactly
+' '→'Ġ', '\n'→'Ċ', 'ï'→'Ã¯', '你'→'ä½ł'. Verified the whole vocab lives in
+this space: 0 of 248,320 token strings contain a codepoint above U+0143,
+and 0 duplicate token strings (so first-wins vs last-wins lookup is moot).
+
+Pipeline now implemented (and measured end-to-end): split RAW text with
+the QWEN35 splitter → byte-encode each pretoken → ignore_merges fast path
+(whole encoded pretoken in vocab → one symbol, llama-vocab.cpp:741) →
+queue BPE over codepoints with real full-table ranks → `token_to_id`.
+Decode = `llama_decode_text()` (llama-vocab.cpp:3799): map every codepoint
+back through the byte table, concatenate bytes, UTF-8 decode.
+
+**5. Fixture regenerated with real ranks on strix-2.** The old fixture's
+subset merges carried subset-index ranks, which is only valid for the
+classic merge-all loop; the queue algorithm needs real full-table ranks.
+`gen_tokenizer_fixture.py` now (a) measures ids with llama-tokenize for 14
+cases (incl. newline, tab-free punctuation, em-dash, CJK-free edge shapes,
+`line1\nline2`), (b) runs true queue-BPE over the FULL 247,587-entry table,
+emitting (real rank, "a b") for fired merges plus every chain-adjacent pair
+at fire time, (c) asserts subset-BPE-with-real-ranks reproduces both the
+full-table symbols and the llama.cpp ids per case:
+
+    ssh strix-2 'cd ~/work/ctx_1732bdb7f3bb && \
+      PYTHONPATH=. python3 kernels/gfx1151/qwen4/engine/gen_tokenizer_fixture.py'
+    fixture written: 39 tokens, 138 merges, 14 cases
+
+(The old `llama-tokenize` build is kept at ~/work/ctx_6a1352896335 per
+coordinator directive until the fixture is final — it is final now; the
+binary was also copied into ~/work/ctx_1732bdb7f3bb for regeneration runs.
+Note: `rsync --delete` from the workstation wipes it — re-copy after sync.)
+
+**Red → green (workstation):**
+
+    # before (old fixture, compressed ranks, no byte encoding):
+    Ran 12 tests in 0.030s
+    FAILED (errors=2)   # ValueError: token 'U' (word 'Unbelievable') not in vocab
+                        # + encode_matches_llama_cpp_ids
+
+    # after (byte encoding + span-merge fix + regenerated fixture):
+    $ python3 -m unittest tests.gfx1151.test_qwen4_engine -v
+    Ran 12 tests in 0.016s
+    OK
+
+**Conclusion:** M3 done — the stdlib tokenizer now reproduces llama.cpp
+v1.1.1 pre=qwen4 ids exactly on all 14 measured cases, with the fixture
+carrying real full-table ranks. The decisive measurement was the control
+-char probe ('\n'→'Ċ'): it exposed the byte-encoding stage that the
+metaspace-escape assumption had been masking.
