@@ -255,3 +255,162 @@ v1.1.1 pre=qwen4 ids exactly on all 14 measured cases, with the fixture
 carrying real full-table ranks. The decisive measurement was the control
 -char probe ('\n'→'Ċ'): it exposed the byte-encoding stage that the
 metaspace-escape assumption had been masking.
+
+## E6 — M4 dispatch graph: 1157 sites, the k_touch stub, and a workgroup-launch-bound overhead
+
+**Goal.** Issue #10 asks for a host driver that mirrors `qwen4_forward_token`
+dispatch-for-dispatch, runs one decode step's graph with trivial "touch"
+kernels against real arena/kernarg addresses, and reports dispatches/token
+plus pure dispatch overhead µs/token. This entry records the machine-derived
+dispatch count, the stub kernel's two encoding bugs (and the `llvm-mc` proof
+that fixed them), and the measured overhead with a launch-vs-packet
+attribution. All GPU runs on strix-2 under `flock /srv/plasm/gpu.lock`.
+
+**1. The dispatch count is 1157, not 1158 — derived from source.**
+Issue #10's note assumed 8 PLE sites; a mechanical re-count of
+`kernels/gfx1201/qwen4/main.asm` (2933 lines) gives **1157**. The count is
+not hand-tallied: `kernels/gfx1151/qwen4/engine/graph.py` parses the
+dispatch sites (ENQ macros + `run_*` helper calls) out of `main.asm`, walks
+the `qwen4_forward_token` region structure, and asserts a per-region
+invariant (`sites_added == n_enq + n_call + 4*n_hc_mix`); `run_hc_mix` is
+expanded as a composite helper (3 ENQ + 2 `run_gemv_q8` = 5 sites).
+
+    prologue      1
+    ple           7            (only il == 1)
+    layer_pre    40 * 5   = 200
+    gdn          30 * 5   = 150
+    attn         10 * 7   =  70
+    layer_post   40 * 18  = 720
+    epilogue      9
+    -----------------------------
+    TOTAL             1157
+
+30 GDN + 10 full-attn layers: `Q4Layer.is_full_attn` (struct offset +0xB4)
+is `(il % 4 == 3)`, set in `gguf_qwen4.asm:658` (0) / `:671` (1). There is
+**no FLASH_ATTN kernel** — `KSLOT_GQA_GATE_FAST` *is* the attention
+computation. Per-layer site count = `28 + (2 if il%4==3) + (7 if il==1)`.
+
+    $ python3 -m kernels.gfx1151.qwen4.engine.graph        # workstation, no GPU
+    total dispatches/token: 1157
+    prologue 1, ple 7, layer_pre 200, gdn 150, attn 70, layer_post 720, epilogue 9
+
+The graph serialises to an 18520-byte binary (`GRAPH_MAGIC 0x46344831` =
+'F4H1'; header `{magic, n_sites}` + one `{grid_x, block_x, lds, barrier}`
+record per site) consumed by the C runner. Geometry invariants hold at every
+site (0 violations): `grid_x >= block_x` and `grid_x % block_x == 0`
+(`kfd_enqueue` uses a hardware `div`), `block_x ∈ {32,128,256}`,
+`lds ∈ {0,1024,2048,3072}`. Total **1,010,098 workgroups / 33,722,112
+threads** per token (the LM head alone is 62080 workgroups).
+
+**2. The stub kernel `k_touch.asm` — two encoding bugs that `llvm-mc` caught.**
+Each site enqueues one trivial gfx1151 kernel built from
+`toolchain/rdna35_gfx11.inc` macros (descriptor `RDNA4_KERNEL_DESC
+256,16,0,2,0,0x80`; entry_off=256 is REQUIRED for the 256-byte COMPUTE_PGM
+alignment). Workgroup 0 only stores the per-dispatch tag into its scratch
+dword, so the host can verify dispatch completion without the 33.7M
+stores/token a full-geometry RMW would generate. The first version hung the
+queue (`rptr` stuck at 0, no kernel-log fault); two independent bugs, both
+found by diffing the nasm-assembled bytes against
+`llvm-mc -triple=amdgcn -mcpu=gfx1151`:
+
+  (a) **immediate vs register.** `R4_S_MOV_B32_LIT 3, 0x75` loads the
+      *constant* `0x75`, so the "workgroup 0?" guard compared a constant and
+      was never true. The gfx1201 qwen4 idiom to read workgroup_id_x is the
+      register form `R4_S_MOV_B32 3, S_TTMP9` (SGPR 117 = ttmp9), used by
+      every gfx1201 kernel (`k_gemv_f32.asm:19`, `k_moe_dn_q5k_b128.asm:72`,
+      …). Golden: `s_mov_b32 s3, ttmp9` → `BE830075` (reg read) vs the
+      `_LIT` form `BE8300FF` (immediate).
+
+  (b) **branch-offset field.** The hand-rolled
+      `dd 0xBFA10000 | ((.skip - $) & 0xFFFF)` treated the `s_cbranch_scc0`
+      field as a raw *byte* offset; the hardware field is a *dword* offset
+      relative to the next instruction. Pinned with an object file (never
+      `-show-encoding`, which leaves `fixup_si_sopp_br` unresolved):
+
+          llvm-mc … -filetype=obj probe.s -o probe.o
+          llvm-objdump -d --mcpu=gfx1151 probe.o
+          s_cbranch_scc0 8   // 0000: BFA10008 <.text+0x24>   ; 4 + 8*4 = 0x24
+
+      i.e. `target = (branch_pc + 4) + (field << 2)`. The `R4_S_CBRANCH_SCC0`
+      macro's `((target - ($ + 4)) >> 2)` computes exactly this and is
+      correct; the hand-rolled literal (field 48) aimed the branch ~190 bytes
+      past the 84-byte kernel, so every taken branch fetched garbage and hung
+      the wave. Fix: use the macro.
+
+Final kernel (64 bytes), verified byte-identical to `llvm-mc` and by
+`rdna.py`:
+
+    s_load_b32 s2, s[0:1], 0x8        ; F4000080 F8000008   s2 = tag
+    s_load_b64 s[0:1], s[0:1], null   ; F4040000 F8000000   s[0:1] = scratch
+    s_mov_b32 s3, ttmp9               ; BE830075            s3 = workgroup_id_x
+    s_waitcnt lgkmcnt(0)              ; BF89FC07
+    s_cmp_eq_u32 s3, 0                ; BF068003
+    s_cbranch_scc0 .skip              ; BFA10007 -> .skip   (field 7)
+    v_mad_u32_u24 v0, v0, 4, s0       ; D60B0000 00010900   v0 = tid*4 + lo
+    v_mad_u32_u24 v1, v0, 0, s1       ; D60B0001 00050100   v1 = hi
+    v_mov_b32_e32 v3, s2              ; 7E060202            v3 = tag
+    global_store_b32 v[0:1], v3, off  ; DC6A0000 007C0300   scratch[tid] = tag
+    s_endpgm                          ; BFB00000
+
+    $ make -C kernels/gfx1151/qwen4 verify   # strix-2, GPU-free
+    RDNA VERIFY PASS: k_touch.bin (64 bytes, 0 invalid instructions on gfx1151)
+
+**3. The runner `stub_runner.c` and the measured overhead.** A zero-libc C
+runner (`gcc -nostdlib -static`, hand-written asm `_start` that aligns the
+stack before `call run_main`) links `kfd.o`, `kfd_init`s, and `kfd_alloc`s
+one `KFD_ALLOC_GTT_EXEC` arena: code at +0, kernarg slots at +0x10000, and a
+pre-zeroed 1 KiB scratch region per dispatch after the kernargs. Each
+dispatch *d* gets kernarg `{scratch_ptr, tag = 0x51000000 + d}`; the timed
+loop enqueues one dispatch per site and `kfd_sync`s once per step
+(`CLOCK_MONOTONIC`, syscall 228), then verifies `scratch(d)[tid] == tag(d)`
+for `tid < block_x` and `0` beyond. Bisecting the original hang by swapping
+the kernel blob proved the KFD setup correct (`stub_runner` against the
+golden `k_smoke.bin` completed with a verify mismatch, exit 6, not a
+timeout), isolating the fault to `k_touch`.
+
+    $ cd kernels/gfx1151/qwen4
+    $ flock /srv/plasm/gpu.lock timeout 300 \
+        ./build/stub_runner build/graph.bin build/k_touch.bin 64
+    F4H_STUB sites=1157 steps=64 dispatches=74048 \
+        us_per_token_median=27823 us_per_dispatch=24 total_ms=1780 verify=OK
+
+**1157 dispatches/token at ~27.8 ms/token (median of 64 tokens), ~24 µs per
+dispatch amortised.** To attribute that, a minimal-geometry graph (same 1157
+dispatches, one workgroup each = 1157 workgroups total) was measured:
+
+    $ flock /srv/plasm/gpu.lock timeout 300 \
+        ./build/stub_runner /tmp/graph_min.bin build/k_touch.bin 64
+    F4H_STUB sites=1157 steps=64 dispatches=74048 \
+        us_per_token_median=114 us_per_dispatch=0 total_ms=8 verify=OK
+
+Two-point decomposition (dispatch packet cost D, workgroup-launch cost W):
+
+    1157·(D + W)          =    114 µs        (minimal: 1157 wg)
+    1157·D + 1010098·W    =  27823 µs        (real:  1,010,098 wg)
+    =>  W ≈ 27.5 ns/workgroup  (~36M wg/s)   -> 27.7 ms/token  (99.7%)
+        D ≈ 71  ns/dispatch                    -> 0.08 ms/token ( 0.3%)
+
+**The stub-graph overhead is workgroup-launch bound, not packet bound.** The
+CP retires ~36M workgroups/s, and this architecture launches ~1M
+workgroups/token, so ~27.7 ms of the ~27.8 ms is pure launch throughput; the
+enqueue/packet path is only ~82 µs/token. A real decode step pays this same
+launch cost *on top of* its actual compute, so 27.8 ms/token is the
+dispatch-overhead floor for the F4 geometry, and the per-dispatch mechanism
+itself is essentially free by comparison.
+
+**Red → green (workstation, offline; synthetic data only).**
+
+    # red (no engine.graph yet):
+    $ python3 -m unittest tests.gfx1151.test_qwen4_engine.TestDispatchGraph
+    Ran 0 tests ... FAILED (errors=1)   # ModuleNotFoundError: engine.graph
+
+    # green:
+    $ python3 -m unittest tests.gfx1151.test_qwen4_engine
+    Ran 24 tests in 0.074s
+    OK
+
+**Conclusion:** M4 done — the dispatch graph is machine-derived (1157 sites,
+correcting the note's 1158), the stub kernel is pinned byte-for-byte against
+`llvm-mc` on gfx1151, and the measured dispatch overhead is ~27.8 ms/token,
+~99.7% of which is workgroup-launch throughput rather than per-dispatch
+packet cost.

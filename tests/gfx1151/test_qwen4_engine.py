@@ -9,7 +9,7 @@ stay green):
   * engine/tokenizer.py - BPE round-trip on a recorded mini-vocab fixture
     (M3; real ids measured from llama.cpp on strix-2, recorded below).
 
-Real-model and GPU verification lives in EXPERIMENTS.md (run on strix-2
+Real-model and GPU verification lives in experiments/f4h.md (run on strix-2
 under flock), not here: CI must not need /srv/plasm/models or /dev/kfd.
 """
 import os
@@ -255,6 +255,220 @@ class TestQwen4Tokenizer(unittest.TestCase):
         # against unicode_regex_split_custom_qwen35 (llama.cpp v1.1.1
         # src/unicode.cpp) and the raw regex via python 'regex' — see E5.
         self.assertEqual(T.pretokenize("a  !"), ["a", " ", " !"])
+
+
+# ---------------------------------------------------------------------------
+# M4: dispatch graph derived from the gfx1201 reference (main.asm)
+#
+# The graph is DERIVED from kernels/gfx1201/qwen4/main.asm line-by-line by
+# engine/graph.py — never from planning notes.  Issue #10's note said 1158
+# dispatches/token ("1 prologue + 30 GDN*28 + 10 attn*30 + 8 PLE + 9 epilogue");
+# a mechanical recount of the source gives PLE=7, not 8, hence 1157.  The
+# counting script output is recorded in experiments/f4h.md (E6).
+# ---------------------------------------------------------------------------
+
+GRAPH_TOTAL = 1157
+GRAPH_PHASE_COUNTS = {
+    "prologue": 1,            # INIT_HC
+    "ple": 7,                 # layer il==1 only: 2 gemv_bf16 + 5 ENQ
+    "layer_pre": 40 * 5,      # run_hc_mix(260) x40
+    "gdn": 30 * 5,            # il%4!=3: 2 gemv_q4_0 + gemv_q8 + 2 ENQ
+    "attn": 10 * 7,           # il%4==3: 4 gemv_q4_0 + quant + 2 ENQ
+    "layer_post": 40 * 18,    # HC_COMBINE + run_hc_mix(5) + 12 more
+    "epilogue": 9,            # COPY_F32 + run_hc_mix(256) + LM + 2 argmax
+}
+
+
+class TestDispatchGraph(unittest.TestCase):
+    """engine/graph.py mirrors main.asm dispatch-for-dispatch (B=1)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from kernels.gfx1151.qwen4.engine import graph as G
+        cls.G = G
+        cls.sites = G.build_graph()
+
+    def _tuples(self, phase=None, name=None, occ=None):
+        out = [s for s in self.sites
+               if (phase is None or s.phase == phase)
+               and (name is None or s.name == name)]
+        if occ is not None:
+            out = [out[occ]]
+        return [(s.grid_x, s.block_x, s.lds, s.barrier) for s in out]
+
+    def test_total_sites(self):
+        self.assertEqual(len(self.sites), GRAPH_TOTAL)
+
+    def test_phase_counts(self):
+        from collections import Counter
+        counts = Counter(s.phase for s in self.sites)
+        self.assertEqual(dict(counts), GRAPH_PHASE_COUNTS)
+
+    def test_layer_site_counts(self):
+        # GDN layer (il%4!=3): 5 pre + 5 gdn + 18 post = 28
+        # attn layer (il%4==3): 5 pre + 7 attn + 18 post = 30
+        # il==1 (PLE layer) adds 7 more.
+        by_il = {}
+        for s in self.sites:
+            if s.il >= 0:
+                by_il.setdefault(s.il, []).append(s)
+        self.assertEqual(sorted(by_il), list(range(40)))
+        for il, sites in by_il.items():
+            # GDN layer = 5 pre + 5 gdn + 18 post = 28; the attn mixer is 7
+            # sites (+2); il==1 adds the 7-site PLE block.
+            want = 28 + (2 if il % 4 == 3 else 0) + (7 if il == 1 else 0)
+            self.assertEqual(len(sites), want, f"il={il}")
+
+    def test_mixer_alternation_and_ple(self):
+        phases_by_il = {}
+        for s in self.sites:
+            if s.il >= 0:
+                phases_by_il.setdefault(s.il, set()).add(s.phase)
+        for il, ph in phases_by_il.items():
+            want_mixer = "attn" if il % 4 == 3 else "gdn"
+            self.assertIn(want_mixer, ph, f"il={il}")
+            self.assertNotIn("attn" if want_mixer == "gdn" else "gdn", ph)
+            if il == 1:
+                self.assertIn("ple", ph)
+            else:
+                self.assertNotIn("ple", ph)
+
+    def test_prologue_epilogue_shapes(self):
+        # INIT_HC: broadcast emb -> ACT_RES_HC[0..3] (main.asm ENQ, barrier 2=SYS)
+        self.assertEqual(self._tuples("prologue", "INIT_HC"), [(2048, 256, 0, 2)])
+        # Last dispatch of the token: ARGMAX_S2 (256, 256, 2048, 1)
+        self.assertEqual(self.sites[-1].name, "ARGMAX_S2")
+        self.assertEqual(self._tuples("epilogue", "ARGMAX_S2"), [(256, 256, 2048, 1)])
+        self.assertEqual(self._tuples("epilogue", "ARGMAX_S1"), [(65536, 256, 2048, 1)])
+        self.assertEqual(self._tuples("epilogue", "COPY_F32"), [(2048, 256, 0, 1)])
+
+    def test_known_site_shapes(self):
+        # (phase, name, occurrence-within-phase+name) -> (grid, block, lds, barrier)
+        # Every value read off main.asm; grids follow the helper formulas
+        # (gemv_q4_0: M*8, gemv_q8: M*16, gemv_f32/bf16: M*32, quant: K).
+        want = {
+            # PLE (il==1)
+            ("ple", "GEMV_BF16", 0): (262144, 32, 0, 1),   # ple_key M=Q4_HC_DIM
+            ("ple", "GEMV_BF16", 1): (65536, 32, 0, 0),    # ple_val M=Q4_N_EMBD
+            ("ple", "HC_NORM", 0): (1024, 256, 1024, 1),
+            ("ple", "HC_NORM", 1): (1024, 256, 1024, 0),
+            ("ple", "PLE_GATE", 0): (1024, 256, 1024, 1),
+            ("ple", "HC_NORM", 2): (1024, 256, 1024, 1),
+            ("ple", "PLE_CONV_ADD", 0): (8192, 256, 0, 1),
+            # layer_pre = run_hc_mix(260)
+            ("layer_pre", "HC_NORM", 0): (1024, 256, 1024, 1),
+            ("layer_pre", "GEMV_Q8", 0): (4160, 32, 0, 1),    # down M=260
+            ("layer_pre", "SCALE_SILU", 0): (256, 256, 0, 1),
+            ("layer_pre", "GEMV_Q8", 1): (131072, 32, 0, 1),  # up M=Q4_HC_DIM
+            ("layer_pre", "HC_PRE_MIX", 0): (2048, 256, 0, 1),
+            # GDN mixer
+            ("gdn", "GEMV_Q4_0", 0): (98304, 32, 0, 1),    # QKVZ M=12288
+            ("gdn", "GEMV_Q8", 0): (1024, 32, 0, 0),       # BA M=64
+            ("gdn", "CONV4_SILU", 0): (8192, 256, 0, 1),
+            ("gdn", "DELTA128", 0): (4096, 128, 2048, 1),
+            ("gdn", "GEMV_Q4_0", 1): (16384, 32, 0, 1),    # out M=Q4_N_EMBD
+            # full-attn mixer
+            ("attn", "GEMV_Q4_0", 0): (65536, 32, 0, 1),   # Q M=8192
+            ("attn", "GEMV_Q4_0", 1): (4096, 32, 0, 0),    # K M=512
+            ("attn", "GEMV_Q4_0", 2): (4096, 32, 0, 0),    # V M=512
+            ("attn", "QK_NORM_ROPE", 0): (4608, 256, 1024, 1),
+            ("attn", "GQA_GATE_FAST", 0): (512, 32, 0, 1),
+            ("attn", "QUANT_Q8_1", 0): (4096, 32, 0, 1),
+            ("attn", "GEMV_Q4_0", 3): (16384, 32, 0, 1),   # out M=Q4_N_EMBD
+            # layer_post
+            ("layer_post", "HC_COMBINE", 0): (8192, 256, 0, 1),
+            ("layer_post", "GEMV_BF16", 0): (8192, 32, 0, 1),   # router M=256
+            ("layer_post", "GEMV_Q4_0", 0): (4096, 32, 0, 0),   # shexp gate M=512
+            ("layer_post", "GEMV_Q4_0", 1): (4096, 32, 0, 0),   # shexp up M=512
+            ("layer_post", "GEMV_F32", 0): (32, 32, 0, 0),      # shexp gate M=1
+            ("layer_post", "MOE_ROUTER", 0): (256, 256, 3072, 1),
+            ("layer_post", "SWIGLU", 0): (512, 256, 0, 0),
+            ("layer_post", "MOE_Q4K", 0): (131072, 32, 0, 1),  # gate experts
+            ("layer_post", "MOE_Q4K", 1): (131072, 32, 0, 0),  # up experts
+            ("layer_post", "GEMV_Q4_0", 2): (16384, 32, 0, 0), # shexp down M=2048
+            ("layer_post", "SWIGLU", 1): (4096, 256, 0, 1),
+            ("layer_post", "MOE_Q4K", 2): (65536, 32, 0, 1),   # down reduce
+            ("layer_post", "HC_COMBINE", 1): (8192, 256, 0, 1),
+            # epilogue
+            ("epilogue", "GEMV_Q8", 0): (4096, 32, 0, 1),      # down M=256
+            ("epilogue", "GEMV_Q4_0", 0): (1986560, 32, 0, 1),  # LM head
+        }
+        for (phase, name, occ), expected in want.items():
+            got = self._tuples(phase, name, occ)
+            self.assertEqual(got, [expected], f"{phase}/{name}[{occ}]")
+
+    def test_moe_kernel_name_count(self):
+        # run_moe_by_type switches kernel by runtime quant type; for the
+        # Q4_K_M model that is MOE_Q4K — 3 per layer x 40 = 120.
+        self.assertEqual(len(self._tuples(None, "MOE_Q4K")), 120)
+
+    def test_sane_geometry(self):
+        for s in self.sites:
+            self.assertGreater(s.grid_x, 0, s)
+            self.assertIn(s.block_x, (32, 128, 256), s)
+            self.assertIn(s.lds, (0, 1024, 2048, 3072), s)
+            self.assertIn(s.barrier, (0, 1, 2), s)
+            self.assertGreaterEqual(s.seq, 0)
+            # kfd_enqueue computes num_wg = grid_x / block_x with a hardware
+            # div: grid must be a nonzero multiple of block.
+            self.assertGreaterEqual(s.grid_x, s.block_x, s)
+            self.assertEqual(s.grid_x % s.block_x, 0, s)
+        self.assertEqual([s.seq for s in self.sites], list(range(GRAPH_TOTAL)))
+
+    def test_csv_roundtrip(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "graph.csv")
+            self.G.write_csv(self.sites, p)
+            back = self.G.read_csv(p)
+        self.assertEqual(len(back), len(self.sites))
+        for a, b in zip(back, self.sites):
+            self.assertEqual((a.seq, a.name, a.grid_x, a.block_x,
+                              a.lds, a.barrier, a.phase, a.il),
+                             (b.seq, b.name, b.grid_x, b.block_x,
+                              b.lds, b.barrier, b.phase, b.il))
+
+    def test_bin_roundtrip(self):
+        # The stub_runner binary format must round-trip the geometry the
+        # GPU runner actually consumes (grid/block/lds/barrier).
+        import struct
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "graph.bin")
+            self.G.write_bin(self.sites, p)
+            with open(p, "rb") as f:
+                raw = f.read()
+            magic, n = struct.unpack_from("<II", raw, 0)
+            self.assertEqual(magic, self.G.GRAPH_MAGIC)
+            self.assertEqual(n, len(self.sites))
+            self.assertEqual(len(raw), 8 + 16 * len(self.sites))
+            back = self.G.read_bin(p)
+        self.assertEqual(len(back), len(self.sites))
+        for a, b in zip(back, self.sites):
+            self.assertEqual((a.seq, a.grid_x, a.block_x, a.lds, a.barrier),
+                             (b.seq, b.grid_x, b.block_x, b.lds, b.barrier))
+
+    def test_bin_rejects_bad_magic(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "bad.bin")
+            with open(p, "wb") as f:
+                f.write(b"\x00" * 8)
+            with self.assertRaises(self.G.GraphParseError):
+                self.G.read_bin(p)
+
+    def test_drift_raises(self):
+        # A truncated main.asm must fail loudly, never silently mis-derive.
+        import tempfile
+        src = self.G.DEFAULT_MAIN.read_text()
+        with tempfile.NamedTemporaryFile("w", suffix=".asm", delete=False) as f:
+            f.write("\n".join(src.splitlines()[:400]))
+            truncated = f.name
+        try:
+            with self.assertRaises(self.G.GraphParseError):
+                self.G.build_graph(main_path=truncated)
+        finally:
+            os.unlink(truncated)
 
 
 if __name__ == "__main__":
