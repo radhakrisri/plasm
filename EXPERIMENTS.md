@@ -35,3 +35,16 @@ verified by running it (not by reasoning). Append; do not rewrite history.
 - **Conclusion:** the checkpoint only covers modifications to tracked files
   (documented in `docs/gfx1151/orchestration.md`); adding `-u` is not an
   option for `stash create` because it would touch the working tree.
+
+## M4: the no-skip gate catches the LLVM_MC situation on a toolchain-less host (F0.6)
+
+- **Hypothesis:** `scripts/ci/no_skip_gate.py` fails (exit 1) on this
+  workstation, where llvm-mc is absent and the gfx1151 golden tests skip.
+- **Command:** `python3 scripts/ci/no_skip_gate.py --package tests/gfx1151`
+- **Output:** `NO-SKIP GATE: package=tests/gfx1151 ran=24 skipped=14
+  failures=0 errors=0` + `NO-SKIP GATE: FAIL` listing all 14 skipped test
+  names; exit code 1.
+- **Conclusion:** the gate turns the E1 "green CI, zero verification"
+  failure mode into a red job; the CI offline job (which installs llvm and
+  exports LLVM_MC) runs the same tests without skips, so the gate passes
+  there and fails only when something silently skips.
