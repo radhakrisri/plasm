@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1
+# llama.cpp benchmark image for Strix Halo (gfx1151), evaluation task B.
+#
+# Build (on a Strix Halo host, rootless podman):
+#   podman build -t eval-qwen-llama -f scripts/bench/llama.cpp/Containerfile .
+# Run: see scripts/bench/llama.cpp/run-llama-bench.sh
+#
+# Base image is the pinned AMD ROCm dev image already present on strix-2
+# (HIP/ROCm 7.16 toolchain). Do not retarget to a floating tag.
+FROM docker.io/rocm/dev-ubuntu-24.04:10.1.0-full
+
+# Pinned llama.cpp release. v1.1.1 -> commit
+# 1579b02545274244eb159d204218d8dfab37baf0 (verified at build time below).
+ARG LLAMA_TAG=v1.1.1
+ARG LLAMA_COMMIT=1579b02545274244eb159d204218d8dfab37baf0
+ARG HIP_ARCH=gfx1151
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates git cmake ninja-build \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 --branch "${LLAMA_TAG}" \
+        https://github.com/ggml-org/llama.cpp.git /opt/llama.cpp \
+    && test "$(git -C /opt/llama.cpp rev-parse HEAD)" = "${LLAMA_COMMIT}" \
+    || { echo "llama.cpp checkout does not match pinned commit ${LLAMA_COMMIT}"; exit 1; }
+
+RUN cmake -S /opt/llama.cpp -B /opt/llama.cpp/build \
+        -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DGGML_HIP=ON \
+        -DCMAKE_HIP_ARCHITECTURES="${HIP_ARCH}" \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DLLAMA_BUILD_TESTS=OFF \
+    && cmake --build /opt/llama.cpp/build --target llama-bench \
+    && install -m 755 /opt/llama.cpp/build/bin/llama-bench /usr/local/bin/llama-bench
+
+# Default entrypoint is llama-bench; the run script passes full arguments.
+ENTRYPOINT ["/usr/local/bin/llama-bench"]
