@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
-# pre-push hook: run the full local gate before pushing.
+# pre-push hook: run the local gate before pushing.
 # Enable with:  git config core.hooksPath hooks
-exec "$(git rev-parse --show-toplevel)/scripts/verify.sh"
+#
+# scripts/ci/prepush.py picks the mode:
+#   * full toolchain (nasm + llvm-objdump/llvm-mc) → scripts/verify.sh;
+#   * toolchain missing → toolchain-free checks only (scripts/verify-lite.sh:
+#     unit tests + workflow-YAML syntax); the full gate still runs in CI and
+#     via `scripts/strix/run.sh strix-1 -- scripts/verify.sh`;
+#   * PLASM_PREPUSH_REMOTE=<host> → full gate on that strix host.
+exec python3 "$(git rev-parse --show-toplevel)/scripts/ci/prepush.py"
