@@ -21,7 +21,10 @@ bits 64
 R11_KERNEL_DESC 256, 40, 1024, 24, 0, 0x80
 times (256 - 64) db 0
 
-    R4_S_MOV_B32         2, S_TTMP9                 ; s2 = group c
+    ; gfx1151: the CP places workgroup_id_x in s2 at wave launch (verified
+    ; against LLVM -mcpu=gfx1151 codegen, which reads s2 as its first insn).
+    ; s2 already holds the group id here -- do NOT clobber it (gfx12 used
+    ; S_TTMP9 for this; gfx11's ttmp map does not carry the workgroup id).
     R11_S_LOAD_B256      4, 0, 0                    ; s[4:5]=out, s[6:7]=x, s[8:9]=w, s10=dim, s11=eps
     R11_S_LOAD_B64       16, 0, 32                  ; s[16:17]=out_q8 (0 if unused)
     R11_S_WAITCNT_LGKM   0
