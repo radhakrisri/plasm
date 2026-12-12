@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# pre-commit: git-identity guardrail (task F0.6).
+#
+# Rejects commits whose author or committer is not a repo-owner identity —
+# the mechanical fix for test-polluted `user.name=t` commits from the E1
+# evaluation. Enabled together with the pre-push hook via:
+#
+#     git config core.hooksPath hooks
+#
+# The allowlist lives in hooks/allowed_emails (override for tests/CI with
+# PLASM_GIT_ALLOWED_EMAILS). Logic + tests: scripts/ci/check_git_identity.py
+# and tests/infra/test_git_identity_hook.py.
+set -u
+hookdir="$(cd "$(dirname "$0")" && pwd)"
+exec python3 "$hookdir/../scripts/ci/check_git_identity.py" "$@"

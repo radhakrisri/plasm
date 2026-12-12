@@ -1,0 +1,7 @@
+# Repo-owner identities allowed to author/commit in this repository.
+# One email per line; '#' starts a comment. Used by hooks/pre-commit via
+# scripts/ci/check_git_identity.py. Override with PLASM_GIT_ALLOWED_EMAILS.
+#
+# Both entries are the repo owner (public: they already appear in git log).
+radha.kri.sri@gmail.com
+125212515+radhakrisri@users.noreply.github.com
