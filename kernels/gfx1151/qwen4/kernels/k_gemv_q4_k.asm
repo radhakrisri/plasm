@@ -67,9 +67,10 @@ times (256 - 64) db 0
     R4_V_LSHRREV_B32_E32 22, R_IMM(4), %1            ; v22 = qs >> 4
     R4_V_AND_B32_E32     22, R_VSRC(21), 22          ; v22 = hi nibbles
     ; -- integer partials: dot(nib4, qx4) and sum(qx4) per half --
-    ; src2 (accumulate) MUST be a VGPR: the dot4 encoding hard-sets the VGPR
-    ; bit for src2, so R_IMM(0) would encode v128 (undefined read).  v6 is a
-    ; loop-invariant zero (also the vaddr for the +0 loads).
+    ; src2 = v6 (loop-invariant zero, also the vaddr for the +0 loads).
+    ; The pre-#53 v6-as-constant workaround is no longer required (R_IMM(0)
+    ; is now a real inline-0, ac48846), but v6 must stay allocated as the
+    ; vaddr for the W[+0] loads, so dot4 keeps using R_VSRC(6) here.
     R4_V_DOT4_I32_I8     23, R_VSRC(21), R_VSRC(17), R_VSRC(6)
     R4_V_DOT4_I32_I8     24, R_VSRC(22), R_VSRC(18), R_VSRC(6)
     R4_V_DOT4_I32_I8     25, R_VSRC(37), R_VSRC(17), R_VSRC(6)
@@ -199,7 +200,7 @@ times (256 - 64) db 0
     R11_GLOBAL_LOAD_SADDR_B32 18, 5, 8, 48           ; v18 = qx_hi = blk[2c+1].qs[4bl]
     R11_GLOBAL_LOAD_SADDR_B32 19, 4, 8               ; v19 = dx_lo = blk[2c].d (f32)
     R11_GLOBAL_LOAD_SADDR_B32 20, 4, 8, 40           ; v20 = dx_hi = blk[2c+1].d
-    R11_S_WAITCNT_LGKM   0
+    R11_S_WAITCNT_VM     0                    ; gfx11: global loads count on VMcnt (same fix as k_gemv_q8 #53)
 
     Q4K_ROW             7, 8, 9, 10, 11, 1           ; row0 -> v1
     Q4K_ROW             12, 13, 14, 15, 16, 2        ; row1 -> v2
