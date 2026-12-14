@@ -382,3 +382,25 @@ the only safe path.
   files (`experiments/f3.md`, `test_gemv_q8_parity.py` — they land via #37).
   strix-2, exact CI recipe: `make -C kernels/gfx1151/qwen4 all kernels` +
   gate → **ran=6 skipped=0 failures=0 errors=0 / PASS**.
+
+## M1 (branch radhakrisri/f4-gdn, stacked on f4-kernels 852ccf8) — GDN reference + RED k_delta128 test
+
+- **E64:** merged origin/radhakrisri/f4-kernels (852ccf8, coordinator's F3
+  merge resolution, RSRC1 0xE0AF0000) into the new stacked branch
+  `radhakrisri/f4-gdn`. strix-2 gfx1151_hw gate after rebuild: rmsnorm +
+  qk_norm_rope parity still GREEN with the new RSRC1 — but
+  `Model.find` now returns a Tensor (F3 API), so the two `[1]` subscripts in
+  test_rmsnorm_parity errored; fixed (b6b7f9c on f4-kernels, cherry-picked
+  here). Gate: ran=8 skipped=0 PASS.
+- **E65:** `ref.ref_gdn_step` added to kernels/gfx1151/qwen4/parity/ref.py —
+  full 128x128 GDN step (decay g=exp(ssm_a*softplus(alpha+dt_bias)),
+  b=sigmoid(beta), kv_mem, rank-1 update, qn readout, RMSNorm*sigmoid(z)
+  epilogue), f64, mirroring the gfx1201 k_delta128 contract and the S=0
+  math of gfx1201 verify_unit.py section 5.
+- **E66 (red/green, local):** tests/gfx1151/test_gdn_ref.py — S=0 case vs
+  verbatim verify_unit.py transcription: first run RED on the hand-computed
+  test only (assumed kn[0]=1; actual 1/sqrt(1+eps), 1.5e-8 off) -> fixed the
+  closed form -> 2/2 OK.
+- **E67 (RED, strix-2):** tests/gfx1151_hw/test_delta128_parity.py (2 tests:
+  zero-state + random-state, all 32 heads, real blk.0.ssm_norm.weight) ->
+  `AssertionError: k_delta128.bin not built` — committed red per TDD.
