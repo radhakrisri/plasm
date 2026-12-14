@@ -65,7 +65,8 @@ times (256 - 64) db 0
     ; -- nibble extraction (corrected M1 pairing) --
     R4_V_AND_B32_E32     21, 21, %1                  ; v21 = 0x0F0F0F0F & qs (lo)
     R4_V_LSHRREV_B32_E32 22, R_IMM(4), %1            ; v22 = qs >> 4
-    R4_V_AND_B32_E32     22, R_VSRC(21), 22          ; v22 = hi nibbles
+    R4_V_AND_B32_E32     22, 21, 22                  ; v22 = hi nibbles (s21 = 0x0F0F0F0F;
+                                                     ; was & v21 = qs&mask — the S1 bug 1)
     ; -- integer partials: dot(nib4, qx4) and sum(qx4) per half --
     ; src2 = v6 (loop-invariant zero, also the vaddr for the +0 loads).
     ; The pre-#53 v6-as-constant workaround is no longer required (R_IMM(0)
@@ -91,10 +92,13 @@ times (256 - 64) db 0
     R4_V_AND_B32_E32     30, 24, 30                  ; v30 &= 0x30
     R4_V_OR_B32_E32      31, R_VSRC(29), 30          ; v31 = sc_lo(hi)
     R4_V_LSHRREV_B32_E32 29, R_IMM(4), %4            ; v29 = P1 >> 4
-    R4_V_AND_B32_E32     29, 25, 29                  ; v29 = (P1>>4)&0xF (shared)
-    R4_V_LSHRREV_B32_E32 30, R_IMM(10), %5           ; v30 = P2 >> 10
+    R4_V_AND_B32_E32     29, 25, 29                  ; v29 = (P1>>4)&0xF (m_lo term)
+    R4_V_LSHRREV_B32_E32 21, R_IMM(8), %4            ; v21 = P1 >> 8 (v21 free:
+    R4_V_AND_B32_E32     21, 25, 21                  ; v21 = (P1>>8)&0xF = S[2c+5]&0xF,
+                                                     ; the sc_hi term — was (P1>>4), S1 bug 2)
+    R4_V_LSHRREV_B32_E32 30, R_IMM(10), %5           ; v30 = P2 >> 10 (bits 14-15)
     R4_V_AND_B32_E32     30, 24, 30
-    R4_V_OR_B32_E32      32, R_VSRC(29), 30          ; v32 = sc_hi(hi)
+    R4_V_OR_B32_E32      32, R_VSRC(21), 30          ; v32 = sc_hi(hi)
     R4_V_LSHRREV_B32_E32 30, R_IMM(2), %3            ; v30 = P0 >> 2
     R4_V_AND_B32_E32     30, 24, 30
     R4_V_OR_B32_E32      33, R_VSRC(29), 30          ; v33 = m_lo(hi)
