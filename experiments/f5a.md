@@ -345,3 +345,11 @@ dim=2048); QK_NORM_ROPE grid 4608/block 256/lds 1024 (18 WGs).
 **Verdict input:** dispatch path ceiling ≈ 650 tok/s (1.5 ms/token, E7);
 real per-token cost = weight traffic at 27–85 GB/s. The F4-host "36 tok/s
 workgroup-launch ceiling" is refuted; it was k_touch's broken guard.
+
+## E9 — wrap-up: gates + CI green, PR opened
+
+- `no_skip_gate --package tests/gfx1151` on strix-1: ran=81 **skipped=0** PASS
+- `no_skip_gate --package tests/gfx1151_hw` on strix-1: ran=8 **skipped=0** PASS
+- tests/infra: 94 OK; tests/gfx1151 local: 81 OK (21 env skips locally, 0 on host)
+- PR https://github.com/radhakrisri/plasm/pull/50 → ci-ok PASS, gpu PASS,
+  offline PASS (run 49298767703). Issue #11 commented with the PR link.
