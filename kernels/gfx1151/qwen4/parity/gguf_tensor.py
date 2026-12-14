@@ -198,8 +198,30 @@ def load_model(model_dir):
         sh, t = _by_name[name]
         return sh.tensor_bytes(t)
 
+    def tensor_bytes(name):
+        sh, t = _by_name[name]
+        return sh.tensor_bytes(t)
+
+    def tensor_slice(name, byte_off, nbytes):
+        """Read nbytes of a tensor at byte offset within it (no full read).
+
+        Expert tensors are ~151 MB; parity tests only need a few rows.
+        """
+        sh, t = _by_name[name]
+        if byte_off < 0 or byte_off + nbytes > t.nbytes:
+            raise GGUFError(
+                f"slice [{byte_off}, {byte_off + nbytes}) out of range "
+                f"for {name} (nbytes={t.nbytes})")
+        with sh._open() as f:
+            f.seek(sh.data_base + t.offset + byte_off)
+            data = f.read(nbytes)
+        if len(data) != nbytes:
+            raise GGUFError(f"short read on {name}: {len(data)} != {nbytes}")
+        return data
+
     m.find = find
     m.tensor_bytes = tensor_bytes
+    m.tensor_slice = tensor_slice
     return m
 
 

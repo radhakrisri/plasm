@@ -17,6 +17,18 @@ Conventions mirror the kernel family:
 
   GEMV (B=1):  y[m] = sum_k W[m, k] * x[k], W row-major M x K, K % 256 == 0.
 
+  Q4_K super-block (144 bytes / 256 elements) — expert-weight format for
+  blk.10-33 ffn_{gate,up}_exps; semantics copied from llama.cpp
+  ggml-quants.c dequantize_row_q4_K + get_scale_min_k4 (pinned commit
+  1579b02545274244eb159d204218d8dfab37baf0, eval-qwen-llama image) and
+  pinned on real model bytes by tests/gfx1151/test_q4k_dequant_golden.py:
+      +0x00  f16   d      (super-block scale)
+      +0x02  f16   dmin   (super-block min)
+      +0x04  u8x12 scales (8 sub-block scales + mins, 6-bit packed)
+      +0x10  u8x128 qs    (4-bit quants; per 32-byte chunk: low nibbles =
+                           even sub-block, high nibbles = odd sub-block)
+      w[i] = d*sc[j]*q - dmin*m[j]  (i in sub-block j of 32 elements)
+
 The GPU accumulates in f32 with v_dot4_i32_i8 per 8-element group and a
 per-group f32 scale; this reference computes the same sum in f64, so parity
 tests compare within a small f32-rounding tolerance (stated per test).
@@ -117,6 +129,61 @@ def dequant_q8_0_block(b, off):
 
 
 # ---------------------------------------------------------------------------
+# Q4_K weight dequantization (K-quant super-block)
+# ---------------------------------------------------------------------------
+
+def _get_scale_min_k4(j, scales):
+    """ggml get_scale_min_k4: sub-block j's (scale, min) as u8 values.
+
+    Copied verbatim from llama.cpp ggml-quants.c (pinned commit
+    1579b02545274244eb159d204218d8dfab37baf0); do not hand-derive.
+    """
+    if j < 4:
+        return scales[j] & 63, scales[j + 4] & 63
+    return ((scales[j + 4] & 0xF) | ((scales[j - 4] >> 6) << 4),
+            (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4))
+
+
+def dequant_q4_k_row(data):
+    """Dequantize one or more Q4_K super-blocks (144 B each, 256 elems).
+
+    data: bytes whose length is a multiple of 144.  Returns a list of
+    floats (256 per super-block), computed in f64 with the same formula
+    ggml evaluates in f32:
+
+        for each 64-element chunk (4 per super-block):
+            sub-block j   -> 32 low  nibbles of the chunk's 32 bytes
+            sub-block j+1 -> 32 high nibbles of the same 32 bytes
+            w[i] = (d*sc)*q - (dmin*m)
+
+    Mirrors dequantize_row_q4_K from llama.cpp ggml-quants.c (pinned
+    commit 1579b02545274244eb159d204218d8dfab37baf0); pinned against real
+    model bytes by tests/gfx1151/test_q4k_dequant_golden.py.
+    """
+    if len(data) % 144 != 0:
+        raise ValueError("Q4_K data must be a multiple of 144 bytes")
+    out = []
+    for base in range(0, len(data), 144):
+        d = f16_to_f32(data[base:base + 2])
+        dmin = f16_to_f32(data[base + 2:base + 4])
+        scales = data[base + 4:base + 16]
+        qs = data[base + 16:base + 144]
+        j = 0
+        for chunk in range(4):
+            sc1, m1 = _get_scale_min_k4(j, scales)
+            sc2, m2 = _get_scale_min_k4(j + 1, scales)
+            d1, mm1 = d * sc1, dmin * m1
+            d2, mm2 = d * sc2, dmin * m2
+            q = qs[chunk * 32:chunk * 32 + 32]
+            for lo in q:
+                out.append(d1 * (lo & 0xF) - mm1)
+            for hi in q:
+                out.append(d2 * (hi >> 4) - mm2)
+            j += 2
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Reference GEMV: Q8_0 weights x Q8_1 activations
 # ---------------------------------------------------------------------------
 
@@ -140,6 +207,25 @@ def ref_gemv_q8_0(W, xq8_1, M, K):
             xb = x[b * 32:(b + 1) * 32]
             acc += dw * sum(q * xv for q, xv in zip(qs, xb))
         y.append(acc)
+    return y
+
+
+def ref_gemv_q4_k(W, xq8_1, M, K):
+    """y[m] = sum_k dequant(W_q4_k)[m,k] * dequant(xq8_1)[k], f64 accumulation.
+
+    W: bytes, M rows x K elements of Q4_K (row = K//256 * 144 bytes, K
+    contiguous per row — the expert-slice layout of blk.N.ffn_*_exps).
+    xq8_1: Q8_1 activation buffer for K elements.
+    Returns a list of M floats.
+    """
+    if K % 256 != 0:
+        raise ValueError("K must be a multiple of 256 (Q4_K super-block)")
+    row_bytes = K // 256 * 144
+    x = dequant_x_q8_1(xq8_1, K)
+    y = []
+    for m in range(M):
+        w = dequant_q4_k_row(W[m * row_bytes:(m + 1) * row_bytes])
+        y.append(sum(wv * xv for wv, xv in zip(w, x)))
     return y
 
 

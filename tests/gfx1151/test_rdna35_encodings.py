@@ -521,6 +521,16 @@ class TestRdna35Gfx11Encodings(unittest.TestCase):
              "v_cvt_f32_f16_e32 v1, v2"),
             ("R4_V_CVT_F32_F16_E32 15, R_VSRC(15)",
              "v_cvt_f32_f16_e32 v15, v15"),
+            # Q4_K kernel needs a VGPR-held shift amount, a VGPR src0 for
+            # cndmask (sc/m select for sub-blocks j>=4), and the imm-first
+            # cmp form for the lane>=16 predicate. Pinned byte-exact from
+            # llvm-mc on gfx1151 (see experiments/f3.md, M3 step 3).
+            ("R4_V_LSHRREV_B32_E32 1, R_VSRC(2), 3",
+             "v_lshrrev_b32_e32 v1, v2, v3"),
+            ("R4_V_CNDMASK_B32_E32 1, R_VSRC(2), 3",
+             "v_cndmask_b32_e32 v1, v2, v3"),
+            ("R4_V_CMP_LE_U32_E32 R_IMM(16), 0",
+             "v_cmp_le_u32_e32 vcc_lo, 16, v0"),
         )
         for nasm_call, llvm_src in cases:
             with self.subTest(case=nasm_call):
