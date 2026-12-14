@@ -119,6 +119,7 @@ class GateEndToEndTests(unittest.TestCase):
                              "import unittest\n"
                              "class T(unittest.TestCase):\n"
                              "    def test_fail(self):\n"
+                             "        \"\"\"Docstring shown by -v between header and dashes.\"\"\"\n"
                              "        self.fail('nope-marker')\n"
                              "    def test_err(self):\n"
                              "        raise RuntimeError('boom-marker')\n"))
