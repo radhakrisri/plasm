@@ -119,6 +119,20 @@ see §4.5.)
 > VOPD surviving unchanged is notable: gfx12 kept the RDNA3-era dual-issue
 > encoding, so the dflash2 fast kernels' dual-FMAC paths port at the encoding
 > level (subject to S5's wave/barrier redesign).
+>
+> **Hazard (F4/M2):** llvm-mc gfx1151 rejects a VOPD pair whose two src0
+> operands share a VGPR bank ("src0 operands must use different VGPR
+> banks"; gfx1201's llvm-mc accepts it) — renumber registers so the two
+> src0s land in different banks, or split into two single VALU ops.
+> Pinned in tests/gfx1151/test_rdna35_encodings.py.
+
+> **Hazard (F4/M3) — MUBUF offsets are 13-bit signed (-4096..4095).**
+> llvm-mc gfx1151 rejects `offset:4096`/`offset:-4097` ("expected a 13-bit
+> signed offset"); the R11 macros used to mask with `& 0x1FFF`, so an
+> out-of-range offset was **silently truncated** (the k_delta128 `+8192`
+> K load read the wrong address).  `_R11_GLOAD/_R11_GSTORE/_R11_GLOAD_SADDR/
+> _R11_GSTORE_SADDR` now `%error` at assemble time; negative + boundary +
+> failure cases pinned in `TestR11MUBUFOffsetGuard`.
 
 ### 4.2 Waitcnt model — ABSENT on gfx11, hardware design difference
 

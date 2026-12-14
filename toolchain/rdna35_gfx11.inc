@@ -144,11 +144,17 @@
 
 ; internal: shared load/store cores (off form: resource field = S_NULL)
 %macro _R11_GLOAD 4            ; vdst, vaddr (pair base), off, opbase
+%if ((%3) < -4096) | ((%3) > 4095)
+%error "R11 MUBUF offset %3 out of signed 13-bit range (-4096..4095); split the access or use a second SGPR pointer"
+%endif
     dd (0xDC000000 | ((%4) << 16) | ((%3) & 0x1FFF))
     dd ((((%1) & 0xFF) << 24) | (S_NULL << 16) | ((%2) & 0xFF))
 %endmacro
 
 %macro _R11_GSTORE 4           ; vaddr (pair base), vdata, off, opbase
+%if ((%3) < -4096) | ((%3) > 4095)
+%error "R11 MUBUF offset %3 out of signed 13-bit range (-4096..4095); split the access or use a second SGPR pointer"
+%endif
     dd (0xDC000000 | ((%4) << 16) | ((%3) & 0x1FFF))
     dd ((S_NULL << 16) | (((%2) & 0xFF) << 8) | ((%1) & 0xFF))
 %endmacro
@@ -222,11 +228,17 @@
 
 ; internal: shared load/store cores (saddr form)
 %macro _R11_GLOAD_SADDR 5       ; vdst, voffset, saddr, off, opbase
+%if ((%4) < -4096) | ((%4) > 4095)
+%error "R11 MUBUF offset %4 out of signed 13-bit range (-4096..4095); split the access or use a second SGPR pointer"
+%endif
     dd (0xDC000000 | ((%5) << 16) | ((%4) & 0x1FFF))
     dd ((((%1) & 0xFF) << 24) | (((%3) & 0xFF) << 16) | ((%2) & 0xFF))
 %endmacro
 
 %macro _R11_GSTORE_SADDR 5      ; voffset, vdata, saddr, off, opbase
+%if ((%4) < -4096) | ((%4) > 4095)
+%error "R11 MUBUF offset %4 out of signed 13-bit range (-4096..4095); split the access or use a second SGPR pointer"
+%endif
     dd (0xDC000000 | ((%5) << 16) | ((%4) & 0x1FFF))
     dd (((%3) & 0xFF) << 16) | (((%2) & 0xFF) << 8) | ((%1) & 0xFF)
 %endmacro
@@ -832,3 +844,37 @@
     dd (0x1A020100 | (((%4) & 0x1FF) << 18) | (((%3) & 0xFF) << 9) | ((%2) & 0xFF))
 %endmacro
 
+
+
+; --- F4/M2: DPP + VOPD encoders for the GDN/GQA fast-kernel ports --------
+; Byte-identical to the gfx12 macros (k_delta128_b4_fast.asm local encoders,
+; isa-delta 4.1: VOPD 8-byte VOPPD32 encoding and v_mov_b32_dpp are the same
+; on gfx1151).  Golden-pinned against llvm-mc --mcpu=gfx1151 in
+; tests/gfx1151/test_rdna35_encodings.py.
+;
+; v_mov_b32_dpp: src0 is 8-bit (VGPR implied, no R_VSRC needed); dpp_ctrl16
+; is the raw control word (row_shr:1 -> 0x0111, quad_perm:[1,0,3,2] ->
+; 0x00B1, quad_perm:[2,3,0,1] -> 0x004E, row_xmask:4 -> 0x0164,
+; row_xmask:8 -> 0x0168).
+%macro R11_V_MOV_B32_DPP 3           ; vdst, vsrc0 (8-bit), dpp_ctrl16
+    dd (0x7E0002FA | (((%1) & 0xFF) << 17))
+    dd (0xFF000000 | (((%3) & 0xFFFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+; VOPD dual-issue (vdstX & vdstY must have opposite parity!).  srcX0/srcY0
+; are 9-bit with bit [8] as the VGPR/SGPR selector (pass R_VSRC(n) for
+; VGPR sources, same convention as the other VOP3-family macros here);
+; srcX1/srcY1 are plain 8-bit register numbers (no selector bit).
+; llvm-mc gfx1151 golden: v_dual_mul_f32 v0, v2, v3 ::
+; v_dual_mul_f32 v1, v5, v6 -> [02 07 c6 c8] [05 0d 00 00], i.e. the macro
+; takes (0, R_VSRC(2), 3, 1, R_VSRC(5), 6).
+%macro R11_V_DUAL_FMAC_F32 6         ; vdstX, srcX0(9-bit), vsrcX1, vdstY, srcY0(9-bit), vsrcY1
+    dd (0xC8000000 | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+    dd ((((%1) & 0xFF) << 24) | ((((%4) >> 1) & 0x7F) << 17) | (((%6) & 0xFF) << 9) | ((%5) & 0x1FF))
+%endmacro
+
+
+%macro R11_V_DUAL_MUL_F32 6          ; vdstX, srcX0(9-bit), vsrcX1, vdstY, srcY0(9-bit), vsrcY1
+    dd (0xC8C60000 | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+    dd ((((%1) & 0xFF) << 24) | ((((%4) >> 1) & 0x7F) << 17) | (((%6) & 0xFF) << 9) | ((%5) & 0x1FF))
+%endmacro
