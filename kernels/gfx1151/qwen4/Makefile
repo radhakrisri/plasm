@@ -53,7 +53,9 @@ $(BUILD)/%.bin: kernels/%.asm $(TOOLCHAIN)/rdna35_gfx11.inc $(TOOLCHAIN)/rdna4_g
 # Static checks that need no GPU.
 verify: $(BUILD)/k_run $(KERN_BIN) $(BUILD)/k_touch.bin $(BUILD)/stub_runner
 	@if [ -n "$(KERN_BIN)" ]; then \
-		python3 $(TOOLCHAIN)/rdna.py --arch gfx1151 --skip-desc 256 $(KERN_BIN); \
+		for b in $(KERN_BIN); do \
+			python3 $(TOOLCHAIN)/rdna.py --arch gfx1151 --skip-desc 256 $$b || exit 1; \
+		done; \
 	else \
 		echo "no kernel blobs yet"; \
 	fi

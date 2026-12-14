@@ -360,3 +360,10 @@ the only safe path.
   (skipped=4)** — the 4 skips are outside tests/gfx1151.
 - **E60 (strix-2):** `python3 scripts/ci/no_skip_gate.py --package tests/gfx1151`
   → **ran=58 skipped=0 failures=0 errors=0 / PASS (0 skips)**.
+- **E61 (strix-2):** CI `offline` job failed: Makefile `verify` passed BOTH
+  kernel bins to `rdna.py`, which takes ONE positional (`rdna.py: error:
+  unrecognized arguments: build/k_rmsnorm.bin`). Latent since the second
+  kernel landed; F4-host's `verify` step just exposed it. Fixed with a `for b
+  in $(KERN_BIN)` loop; `PATH=/opt/rocm/llvm/bin:$PATH make -C
+  kernels/gfx1151/qwen4 verify` → 3x "RDNA VERIFY PASS" (k_rmsnorm,
+  k_qk_norm_rope, k_touch) + k_run/stub_runner readelf checks clean.
