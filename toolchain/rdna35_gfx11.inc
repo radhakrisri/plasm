@@ -402,27 +402,47 @@
 %endmacro
 
 
+; Scalar ALU operand guard (F3 2026-12-14): user SGPRs are <= 105 and inline
+; literals are R_IMM(0..64) = 128..192.  A larger operand (e.g. R_IMM(144) =
+; 272) used to be silently masked & 0xFF into a WRONG SGPR reference (encoded
+; as s_mul_i32 sX; sY; s16 and faulted with a wild W pointer on strix-1).
+; Materialize big constants with R4_S_MOV_B32_LIT into an SGPR first.
 %macro R4_S_ADD_CO_CI_U32 3         ; sdst, ssrc0, ssrc1 (op=0x04)
+    %if ((%2) > 192) | ((%3) > 192)
+    %error "S_ALU operand > 192: not an SGPR nor R_IMM(0..64); would silently wrap to a wrong SGPR"
+    %endif
     dd (0x82000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
 %endmacro
 
 
 %macro R4_S_ADD_CO_U32 3            ; sdst, ssrc0, ssrc1 (op=0x00)
+    %if ((%2) > 192) | ((%3) > 192)
+    %error "S_ALU operand > 192: not an SGPR nor R_IMM(0..64); would silently wrap to a wrong SGPR"
+    %endif
     dd (0x80000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
 %endmacro
 
 
 %macro R4_S_AND_B32 3               ; sdst, ssrc0, ssrc1 (op=0x16)
+    %if ((%2) > 192) | ((%3) > 192)
+    %error "S_ALU operand > 192: not an SGPR nor R_IMM(0..64); would silently wrap to a wrong SGPR"
+    %endif
     dd (0x8B000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
 %endmacro
 
 
 %macro R4_S_AND_NOT1_B32 3          ; sdst, ssrc0, ssrc1 (op=0x22)
+    %if ((%2) > 192) | ((%3) > 192)
+    %error "S_ALU operand > 192: not an SGPR nor R_IMM(0..64); would silently wrap to a wrong SGPR"
+    %endif
     dd (0x91000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
 %endmacro
 
 
 %macro R4_S_AND_SAVEEXEC_B32 2      ; sdst, ssrc0
+    %if (%2) > 192
+    %error "S_ALU operand > 192: not an SGPR nor R_IMM(0..64); would silently wrap to a wrong SGPR"
+    %endif
     dd (0xBE802000 | (((%1) & 0x7F) << 16) | ((%2) & 0xFF))
 %endmacro
 
@@ -463,31 +483,49 @@
 
 
 %macro R4_S_CMP_EQ_U32 2            ; ssrc0, ssrc1 (op=0x06)
+    %if ((%1) > 192) | ((%2) > 192)
+    %error "S_ALU operand > 192: not an SGPR nor R_IMM(0..64); would silently wrap to a wrong SGPR"
+    %endif
     dd (0xBF060000 | (((%2) & 0xFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
 
 %macro R4_S_CMP_GE_U32 2            ; ssrc0, ssrc1 (op=0x09)
+    %if ((%1) > 192) | ((%2) > 192)
+    %error "S_ALU operand > 192: not an SGPR nor R_IMM(0..64); would silently wrap to a wrong SGPR"
+    %endif
     dd (0xBF090000 | (((%2) & 0xFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
 
 %macro R4_S_CMP_LT_U32 2            ; ssrc0, ssrc1 (op=0x0A)
+    %if ((%1) > 192) | ((%2) > 192)
+    %error "S_ALU operand > 192: not an SGPR nor R_IMM(0..64); would silently wrap to a wrong SGPR"
+    %endif
     dd (0xBF0A0000 | (((%2) & 0xFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
 
 %macro R4_S_LSHL_B32 3              ; sdst, ssrc0, ssrc1 (op=0x08)
+    %if ((%2) > 192) | ((%3) > 192)
+    %error "S_ALU operand > 192: not an SGPR nor R_IMM(0..64); would silently wrap to a wrong SGPR"
+    %endif
     dd (0x84000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
 %endmacro
 
 
 %macro R4_S_LSHR_B32 3              ; sdst, ssrc0, ssrc1 (op=0x0A)
+    %if ((%2) > 192) | ((%3) > 192)
+    %error "S_ALU operand > 192: not an SGPR nor R_IMM(0..64); would silently wrap to a wrong SGPR"
+    %endif
     dd (0x85000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
 %endmacro
 
 
 %macro R4_S_MOV_B32 2               ; sdst, ssrc0
+    %if (%2) > 192
+    %error "S_ALU operand > 192: not an SGPR nor R_IMM(0..64); would silently wrap to a wrong SGPR"
+    %endif
     dd (0xBE800000 | (((%1) & 0x7F) << 16) | ((%2) & 0xFF))
 %endmacro
 
@@ -499,6 +537,9 @@
 
 
 %macro R4_S_MUL_I32 3               ; sdst, ssrc0, ssrc1 (op=0x2C)
+    %if ((%2) > 192) | ((%3) > 192)
+    %error "S_ALU operand > 192: not an SGPR nor R_IMM(0..64); would silently wrap to a wrong SGPR"
+    %endif
     dd (0x96000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
 %endmacro
 
@@ -509,16 +550,25 @@
 
 
 %macro R4_S_OR_B32 3                ; sdst, ssrc0, ssrc1 (op=0x18)
+    %if ((%2) > 192) | ((%3) > 192)
+    %error "S_ALU operand > 192: not an SGPR nor R_IMM(0..64); would silently wrap to a wrong SGPR"
+    %endif
     dd (0x8C000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
 %endmacro
 
 
 %macro R4_S_SUB_CO_U32 3            ; sdst, ssrc0, ssrc1 (op=0x01)
+    %if ((%2) > 192) | ((%3) > 192)
+    %error "S_ALU operand > 192: not an SGPR nor R_IMM(0..64); would silently wrap to a wrong SGPR"
+    %endif
     dd (0x80800000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
 %endmacro
 
 
 %macro R4_S_XOR_B32 3               ; sdst, ssrc0, ssrc1 (op=0x1A)
+    %if ((%2) > 192) | ((%3) > 192)
+    %error "S_ALU operand > 192: not an SGPR nor R_IMM(0..64); would silently wrap to a wrong SGPR"
+    %endif
     dd (0x8D000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
 %endmacro
 

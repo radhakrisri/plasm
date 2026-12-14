@@ -42,7 +42,8 @@
 ;                   acc += dx_lo*term_lo + dx_hi*term_hi
 ;
 ; VGPRs (40 declared): v0 lane (workgroup-local id); v1/v2 acc row0/row1;
-;   v3 = 2c; v4 = 80c; v5 = 80c+4bl; v6 = zero/scratch;
+;   v3 = 2c; v4 = 80c; v5 = 80c+4bl; v6 = loop-invariant zero (dot4 src2 +
+;   vaddr for +0 loads);
 ;   v7..v11 row-A {qs,dw,P0,P1,P2}; v12..v16 row-B;
 ;   v17 qx_lo, v18 qx_hi, v19 dx_lo (f32), v20 dx_hi (f32);
 ;   v21..v35 temps; v36 = 4L+16 (qs dword offset); v37 = 0x01010101 (ones).
@@ -66,10 +67,13 @@ times (256 - 64) db 0
     R4_V_LSHRREV_B32_E32 22, R_IMM(4), %1            ; v22 = qs >> 4
     R4_V_AND_B32_E32     22, R_VSRC(21), 22          ; v22 = hi nibbles
     ; -- integer partials: dot(nib4, qx4) and sum(qx4) per half --
-    R4_V_DOT4_I32_I8     23, R_VSRC(21), R_VSRC(17), R_IMM(0)
-    R4_V_DOT4_I32_I8     24, R_VSRC(22), R_VSRC(18), R_IMM(0)
-    R4_V_DOT4_I32_I8     25, R_VSRC(37), R_VSRC(17), R_IMM(0)
-    R4_V_DOT4_I32_I8     26, R_VSRC(37), R_VSRC(18), R_IMM(0)
+    ; src2 (accumulate) MUST be a VGPR: the dot4 encoding hard-sets the VGPR
+    ; bit for src2, so R_IMM(0) would encode v128 (undefined read).  v6 is a
+    ; loop-invariant zero (also the vaddr for the +0 loads).
+    R4_V_DOT4_I32_I8     23, R_VSRC(21), R_VSRC(17), R_VSRC(6)
+    R4_V_DOT4_I32_I8     24, R_VSRC(22), R_VSRC(18), R_VSRC(6)
+    R4_V_DOT4_I32_I8     25, R_VSRC(37), R_VSRC(17), R_VSRC(6)
+    R4_V_DOT4_I32_I8     26, R_VSRC(37), R_VSRC(18), R_VSRC(6)
     R4_V_CVT_F32_I32_E32 23, R_VSRC(23)
     R4_V_CVT_F32_I32_E32 24, R_VSRC(24)
     R4_V_CVT_F32_I32_E32 25, R_VSRC(25)
@@ -135,8 +139,21 @@ times (256 - 64) db 0
     R11_S_LOAD_B256      4, 0, 0                     ; s[4:11] = {y,W,x,M,K}
     R11_S_WAITCNT_LGKM   0
 
+    ; loop constants (materialized before first use: S_MUL_I32 takes no
+    ; literal > R_IMM(64); the R4_S_* %error guard rejects out-of-range
+    ; operands -- R_IMM(144) used to wrap to s16 and fault)
+    R4_S_MOV_B32_LIT     22, 144                     ; one Q4_K superblock
+    R4_S_MOV_B32_LIT     16, 144                     ; W stride: 1 superblock/iter
+    R4_S_MOV_B32_LIT     17, 320                     ; x stride: 8 blocks * 40 B
+    R4_S_MOV_B32_LIT     21, 0x0F0F0F0F              ; nibble mask
+    R4_S_MOV_B32_LIT     23, 0x3F                    ; 63
+    R4_S_MOV_B32_LIT     24, 0x30                    ; 0x30
+    R4_S_MOV_B32_LIT     25, 0x0F                    ; 0x0F
+    R4_S_MOV_B32_LIT     30, 0xFE                    ; ~1
+    R4_S_MOV_B32_LIT     31, 0x1C                    ; 4*7
+
     R4_S_LSHR_B32        12, 11, R_IMM(8)            ; s12 = n_iters = K/256
-    R4_S_MUL_I32         13, 12, R_IMM(144)          ; s13 = row bytes
+    R4_S_MUL_I32         13, 12, 22                  ; s13 = row bytes
     R4_S_MUL_I32         14, 2, 13                   ; s14 = row0 * row_bytes
     R4_S_ADD_CO_U32      6, 6, 14                    ; s[6:7] = W + row0*row_bytes
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
@@ -152,16 +169,6 @@ times (256 - 64) db 0
 .row1_ok:
 
     R4_S_MOV_B32         15, R_IMM(0)                ; iter = 0
-    R4_S_MOV_B32_LIT     16, 144                     ; W stride: 1 superblock/iter
-    R4_S_MOV_B32_LIT     17, 320                     ; x stride: 8 blocks * 40 B
-
-    ; loop constants
-    R4_S_MOV_B32_LIT     21, 0x0F0F0F0F              ; nibble mask
-    R4_S_MOV_B32_LIT     23, 0x3F                    ; 63
-    R4_S_MOV_B32_LIT     24, 0x30                    ; 0x30
-    R4_S_MOV_B32_LIT     25, 0x0F                    ; 0x0F
-    R4_S_MOV_B32_LIT     30, 0xFE                    ; ~1
-    R4_S_MOV_B32_LIT     31, 0x1C                    ; 4*7
 
     ; accumulators + per-lane offsets
     R4_V_MOV_B32_E32     1, R_IMM(0)                 ; accA = 0
