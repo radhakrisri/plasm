@@ -95,23 +95,27 @@ print_u64:
     push r11
     mov rbx, rsi
     lea r10, [num_buf+31]
-    mov byte [r10], 10          ; newline at the end (digits go before it)
-    dec r10                     ; r10 = write cursor
+    mov byte [r10], 10          ; trailing newline (digits land before it)
 .start:
     mov rax, rbx
     xor rdx, rdx
     mov r11, 10
     div r11                     ; rax = quotient, rdx = digit
     add dl, '0'
-    dec r10
+    dec r10                     ; first digit lands at num_buf[30]
     mov [r10], dl
-    test rax, rax
+    mov rbx, rax                ; F3 fix: advance to the next digit -- the
+                                ; old code reloaded the ORIGINAL value every
+                                ; iteration, so div never reached 0 and the
+                                ; loop ran away for any value >= 10 (only
+                                ; single-digit values ever terminated)
+    test rbx, rbx
     jnz .start
     ; label first
     call kfd_print_str          ; rdi = label (untouched)
-    ; digits: one char at a time via SYS_write
+    ; digits: one char at a time via SYS_write, through the trailing '\n'
 .digits:
-    lea rcx, [num_buf+31]
+    lea rcx, [num_buf+32]
     cmp r10, rcx
     jae .done
     mov eax, SYS_write
@@ -221,6 +225,9 @@ _start:
     mov rsi, rbx
     add rsi, [copied]
     pop rdx
+    mov r10, [copied]           ; file offset: pread64's 4th arg is r10 and
+                                ; kfd_init leaves r10=1 (MAP_SHARED) behind -
+                                ; without this the copy lands 1 byte shifted
     syscall
     test rax, rax
     jle .e_read
@@ -283,9 +290,13 @@ _start:
     cmp r15d, dword [ndisp_cnt]
     jae .disp_done
     lea rdi, [rbx]
-    add rdi, [hdr_buf+C_KCODE_OFF]   ; kernel descriptor VA
-    mov rsi, rbx
-    add rsi, [hdr_buf+C_KA_OFF]      ; kernarg VA
+    mov eax, [hdr_buf+C_KCODE_OFF]   ; u32: high half of the qword at +0x34 is
+    add rdi, rax           ; kernel descriptor VA (bench_bytes; a qword add
+                           ; would fold bench_bytes into the VA)
+    lea rsi, [rbx]
+    mov eax, [hdr_buf+C_KA_OFF]      ; u32 load: the qword at +0x30 is
+    add rsi, rax            ; kernarg_off | kernel_off<<32 -- adding it whole
+                           ; offsets the kernarg VA by 4 TiB (GPU page fault)
     mov edx, [grid_x]
     mov ecx, [block_x]
     mov r8d, [lds_bytes]
