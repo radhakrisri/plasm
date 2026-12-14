@@ -314,36 +314,31 @@ def gdn_k_head_map(n_v_heads=32, n_k_heads=16):
     return [hv % n_k_heads for hv in range(n_v_heads)]
 
 
-def ref_gdn_step(q, k, v, z, beta, alpha, dt_bias, ssm_a, ssm_norm, S,
-                 eps=1e-6):
-    """One Gated DeltaNet step for ONE head; CPU mirror of k_delta128.
+def ref_gdn_step_prenorm(q, k, v, beta, alpha, dt_bias, ssm_a, S,
+                         eps=1e-6):
+    """One Gated DeltaNet step for ONE head, PRE-NORM output.
 
-    Mirrors the gfx1201 kernel contract (kernels/gfx1201/qwen4/kernels/
-    k_delta128.asm header) and the S=0 degenerate math of gfx1201
-    verify_unit.py exactly:
-
-      1. qn = q / sqrt(sum(q^2) + eps) / sqrt(128)      (1/sqrt(128) scale)
-         kn = k / sqrt(sum(k^2) + eps)
-      2. g = exp(ssm_a * softplus(alpha + dt_bias));  b = sigmoid(beta)
-      3. S[:, j] *= g;  kv_mem[j] = sum_i S[i, j] * kn[i]
-         delta[j] = (v[j] - kv_mem[j]) * b
-      4. S[i, j] += kn[i] * delta[j]
-         out[j] = sum_i S[i, j] * qn[i]
-      5. out[j] *= rsq(mean(out^2) + eps) * ssm_norm[j] * sigmoid(z[j])
+    Same math as ref_gdn_step steps 1-4, stopping before the RMSNorm +
+    sigmoid-gate of step 5.  This is exactly the contract of
+    kernels/gfx1201/qwen4/kernels/k_delta128_b4_fast.asm (F4 b4_fast):
+    it overwrites v with the f32 pre-norm out IN PLACE (qkv_conv
+    +t*32768 +16384 +hv*512 +j*4) and checkpoints the state to its
+    S_out[t] slot; a separate k_gdn_norm_gate_q8 dispatch applies step 5
+    and Q8_1-quantizes (that kernel, not this one, produces gdn_out).
 
     Args (all plain Python floats/lists, f64 accumulation):
-      q, k, v, z : 128 floats each (this head's projections)
+      q, k, v  : 128 floats each (this head's projections)
       beta, alpha, dt_bias, ssm_a : floats (this head's scalars)
-      ssm_norm   : 128 floats
-      S          : flat 128*128 floats, row-major S[i*128 + j] (state in)
+      S        : flat 128*128 floats, row-major S[i*128 + j] (state in)
 
-    Returns (out, S_new): out is 128 floats, S_new the flat updated state.
+    Returns (out_prenorm, S_new): out_prenorm 128 floats, S_new the flat
+    updated state.
     """
     n = 128
-    if len(q) < n or len(k) < n or len(v) < n or len(z) < n:
-        raise ValueError("q/k/v/z too short")
-    if len(ssm_norm) < n or len(S) < n * n:
-        raise ValueError("ssm_norm/S too short")
+    if len(q) < n or len(k) < n or len(v) < n:
+        raise ValueError("q/k/v too short")
+    if len(S) < n * n:
+        raise ValueError("S too short")
     inv_sq = 1.0 / math.sqrt(float(n))
     qn = [x / math.sqrt(sum(t * t for t in q) + eps) * inv_sq for x in q]
     kn = [x / math.sqrt(sum(t * t for t in k) + eps) for x in k]
@@ -369,6 +364,37 @@ def ref_gdn_step(q, k, v, z, beta, alpha, dt_bias, ssm_a, ssm_norm, S,
         for i in range(n):
             acc += S_new[i * n + j] * qn[i]
         out[j] = acc
+    return out, S_new
+
+
+def ref_gdn_step(q, k, v, z, beta, alpha, dt_bias, ssm_a, ssm_norm, S,
+                 eps=1e-6):
+    """One Gated DeltaNet step for ONE head; CPU mirror of k_delta128.
+
+    Mirrors the gfx1201 kernel contract (kernels/gfx1201/qwen4/kernels/
+    k_delta128.asm header) and the S=0 degenerate math of gfx1201
+    verify_unit.py exactly: steps 1-4 are ref_gdn_step_prenorm (qn/kn,
+    g/b, decay + kv_mem + delta, rank-1 update, out = S' . qn); step 5
+    then normalizes and gates:
+
+      5. out[j] *= rsq(mean(out^2) + eps) * ssm_norm[j] * sigmoid(z[j])
+
+    Args (all plain Python floats/lists, f64 accumulation):
+      q, k, v, z : 128 floats each (this head's projections)
+      beta, alpha, dt_bias, ssm_a : floats (this head's scalars)
+      ssm_norm   : 128 floats
+      S          : flat 128*128 floats, row-major S[i*128 + j] (state in)
+
+    Returns (out, S_new): out is 128 floats (post-norm+gate), S_new the
+    flat updated state.
+    """
+    n = 128
+    if len(q) < n or len(k) < n or len(v) < n or len(z) < n:
+        raise ValueError("q/k/v/z too short")
+    if len(ssm_norm) < n or len(S) < n * n:
+        raise ValueError("ssm_norm/S too short")
+    out, S_new = ref_gdn_step_prenorm(q, k, v, beta, alpha, dt_bias,
+                                      ssm_a, S, eps=eps)
     inv_r = 1.0 / math.sqrt(sum(t * t for t in out) / n + eps)
     return ([out[j] * inv_r * ssm_norm[j] * _sigmoid(z[j]) for j in range(n)],
             S_new)

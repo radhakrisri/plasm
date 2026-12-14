@@ -501,3 +501,43 @@ the only safe path.
   dir + fresh checkout, 10/10 OK) and a --failed CI rerun was fully
   green -> transient (GPU contention window), not a code defect.
   PR #49 green: offline + gpu + ci-ok pass.
+
+## M1 (dispatch ctx_bd854c60200f, branch radhakrisri/f4-b4fast) — b4_fast output-format answer + RED parity test
+
+- **E78 (open question ANSWERED — b4_fast output format is FLOAT, not Q8_1):**
+  the dispatch notes asked whether `k_delta128_b4_fast` has a fused Q8_1
+  epilogue or emits float.  Read of the gfx1201 source settles it: **float
+  (pre-norm) + 4 state checkpoints; the Q8_1 comes from a separate kernel.**
+  Source lines:
+  - `kernels/gfx1201/qwen4/kernels/k_delta128_b4_fast.asm:14-15` —
+    `+0x08: u64 qkv_conv_base (stride 32768B per token; pre-norm out[t,hv,j]
+    written in-place over v at +16384+hv*512+j*4)`;
+  - same file `:22-25` — `+0x40..+0x58: S_out[0..3] (post-t0..t3 state)`;
+  - `:264` — `Pass B: S[r] += k_norm[i] * delta; store S_out[t] (b128);
+    out += S[r] * q_norm[i]`, stored at `:288`
+    (`R4_GLOBAL_STORE_B128 1, (32+_r*4), 44, (_r*512)` = S_out) and `:300`
+    (`R4_GLOBAL_STORE_B128 3, 24, 34, 0` = pre-norm out over v);
+  - the Q8_1 is `kernels/gfx1201/qwen4/kernels/k_gdn_norm_gate_q8.asm:6-7` —
+    `y[j] = RMSNorm(out, ssm_norm)[j] * sigmoid(z[t, hv, j])` and quantizes
+    `4x32 floats -> Q8_1 at gdn_out_q8_base + t*5120`.
+  Consequence: the b4_fast parity test expects pre-norm f32 output + 4
+  `S_out` checkpoints, and pins `gdn_out` untouched (epilogue writes it).
+- **E79 (register-usage question settled by grep — epilogue is v16..v27,
+  NOT v32..v35):** `k_gdn_norm_gate_q8.asm:96-102` calls
+  `WAVE32_QUANT_Q8_1 2, 15, 4, 16, 38` → `_vt=16` uses **v16..v27** (12
+  temps) and `_st=38` uses **s38..s43** (6 temps); with v0..v15 live
+  (lane/gid/y), max VGPR = v27, so the original `RDNA4_KERNEL_DESC 256, 96,
+  0, 32, 0, 0x80` (`:16`) **is correct** — no desc bump needed on gfx1151.
+  (b4_fast itself: 96 VGPRs per its header `:10`; WAVE32's 6 SGPRs must
+  stay even-aligned per `q8_1_inline_r11.inc`.)
+- **E80 (RED test written):** `tests/gfx1151_hw/test_delta128_b4_fast_parity.py`
+  — 12-segment 96B-kernarg case (gdn_out 4x5120B, qkv 4x8192 f32, z
+  4x12288 f32, ba 4x64 f32, S_in + 4x S_out 32*128*128 f32 each, dt_bias,
+  ssm_a, real `blk.0.ssm_norm.weight`), `grid_x=8192, block_x=32, lds=0`;
+  threads `ref.ref_gdn_step_prenorm` (new, f64) over 4 tokens x 32 heads and
+  checks S_out[0..3] + in-place pre-norm out (abs tol 1e-4) + gdn_out stays
+  zero.  `ref.py` refactor: `ref_gdn_step` now calls the new
+  `ref_gdn_step_prenorm` (steps 1-4) + norm/gate (step 5) — semantics
+  identical; offline check `python3 -m unittest tests.gfx1151.test_gdn_ref`
+  → **Ran 3 tests, OK** (workstation).  RED run on strix-2 (kernel bin
+  absent → loud AssertionError) appended below after execution.
