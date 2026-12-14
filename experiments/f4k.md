@@ -436,3 +436,27 @@ the only safe path.
   modifier name for row_shr:0) ->
   `LLVM_MC=... python3 -m unittest tests.gfx1151.test_rdna35_encodings`
   **Ran 24 tests OK**; no-skip gate tests/gfx1151: **ran=60 skipped=0 PASS**.
+
+## M3 — k_delta128 port (branch radhakrisri/f4-gdn)
+
+- **E72 (source inconsistency + arbiter):** gfx1201 k_delta128.asm header
+  documents `gdn_out float[4096]` but its epilogue fuses WAVE32_QUANT_Q8_1
+  (5120B Q8_1), and verify_unit.py compares raw f32 - mutually
+  inconsistent, so verify_unit demonstrably does not gate this kernel.
+  Second conflict: verify_unit uses `hk = hv >> 1`, kernel uses `hk = hv & 15`.
+  Coordinator checked llama.cpp (pinned eval-qwen-llama container,
+  ggml-cpu/ops.cpp ggml_compute_forward_gated_delta_net: `iq1 = iv1 % neq1`):
+  **hv % H_k wins**. Port keeps the shipped Q8_1 epilogue; parity test
+  dequantizes; ref.gdn_k_head_map(32, 16) + a pinning unit test now encode
+  the mapping. Rule going forward: llama.cpp/ggml arbitrates ref-vs-kernel.
+- **E73 (port, GREEN build):** kernels/gfx1151/qwen4/kernels/k_delta128.asm
+  - s_wait_kmcnt/dscnt -> R11_S_WAITCNT_LGKM, loadcnt -> _VM, combined ->
+    _VMLGKM; R4_S_BARRIER -> R11_S_BARRIER; R4_GLOBAL_*_B32 ->
+    R11_GLOBAL_*_SADDR_B32; dropped `s_mov s2, s_ttmp9` (gfx1151 CP puts
+    workgroup id in s2, k_rmsnorm convention).
+  - **13-bit MUBUF offset limit:** the gfx12 `+8192` K load does not fit
+    the gfx11 MUBUF 13-bit signed offset (_R11_GLOAD_SADDR masks &0x1FFF,
+    silently truncating 8192 -> 0); fixed with a second SGPR pointer
+    s[22:23] = q_ptr + 8192 (s22/s23 dead after the q load). All other
+    offsets (512/1024/1536) fit.
+  - nasm -Wall -Werror clean; build/k_delta128.bin 1896 B.

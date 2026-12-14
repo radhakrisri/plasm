@@ -6,15 +6,22 @@ on a Strix host until kernels/gfx1151/qwen4/build/k_delta128.bin is built
 and passes, then stay green forever after.
 
 Kernel contract (port of kernels/gfx1201/qwen4/kernels/k_delta128.asm):
-  32 workgroups (hv = 0..31, hk = hv >> 1), 128 threads (j = 0..127):
+  32 workgroups (hv = 0..31, hk = hv & 15 - GGUF
+  _LinearAttentionVReorderBase tiled order, per the kernel's `and 15`;
+  note verify_unit.py's `hv >> 1` is stale), 128 threads (j = 0..127):
     1. L2-norm q[hk] (scaled 1/sqrt(128)) & k[hk] (eps=1e-6) -> LDS
     2. g = exp(ssm_a[hv] * softplus(alpha[hv] + dt_bias[hv])),
        b = sigmoid(beta[hv])
     3. S[hv,:,j] *= g; kv_mem = sum_i S[i,j]*k[i]; delta = (v[j]-kv_mem)*b
     4. S[hv,:,j] += k[:] * delta; out[j] = sum_i S[i,j]*q[i]
-    5. RMSNorm(out, ssm_norm, eps=1e-6) * sigmoid(z[hv,j]) -> gdn_out
+    5. RMSNorm(out, ssm_norm, eps=1e-6) * sigmoid(z[hv,j]) -> Q8_1 gdn_out
   kernarg (64 B, 8 u64 slots):
-    +0x00 u64 gdn_out  f32[4096]      +0x08 u64 qkv_conv f32[8192]
+    +0x00 u64 gdn_out  Q8_1 128 blocks x 40B = 5120B
+                       (f32 d, f32 s, 32 x i8 per block; the kernel's
+                       epilogue fuses WAVE32_QUANT_Q8_1 - inherited from
+                       the gfx1201 source, whose header comment "float
+                       [4096]" is stale)
+                       +0x08 u64 qkv_conv f32[8192]
                                                (Q[2048] | K[2048] | V[4096])
     +0x10 u64 z        f32[4096]      +0x18 u64 ba f32[64] (beta[32]|alpha[32])
     +0x20 u64 state    f32[32,128,128] (in-out)
@@ -50,22 +57,34 @@ KERNEL_BIN = (REPO_ROOT / "kernels" / "gfx1151" / "qwen4" / "build"
               / "k_delta128.bin")
 KRUN = REPO_ROOT / "kernels" / "gfx1151" / "qwen4" / "build" / "k_run"
 
-# f32 kernel (serial/LDS-tree f32 sums over 128 terms, v_rcp/v_rsq
-# approximations) vs f64 reference: same head-room argument as the
-# rmsnorm parity test; an indexing or contract bug gives O(1) errors.
-TOLERANCE = 1e-3
+# The kernel emits Q8_1 (fused WAVE32_QUANT_Q8_1 epilogue).  Per-element
+# error vs the f64 ref: 0.5 LSB of the block scale d = amax/127, plus f32
+# accumulation and v_rcp/v_rsq slack - we allow 1.5 * d per element, which
+# still catches any indexing/contract bug (those give O(amax) errors).
+Q8_LSB_SLACK = 1.5
 EPS = 1e-6
 N_HEADS = 32
 
 
+def _dequant_q8_1(buf):
+    """Q8_1 buffer -> (values f32[4096], per-element block scale d)."""
+    vals, scales = [], []
+    for i in range(0, len(buf), 40):
+        d, _s = struct.unpack_from("<ff", buf, i)
+        qs = struct.unpack_from("<32b", buf, i + 8)
+        vals.extend(d * q for q in qs)
+        scales.extend([d] * 32)
+    return vals, scales
+
+
 def _delta128_case(qkv_conv, z, beta_alpha, dt_bias, ssm_a, ssm_norm, state):
-    """One k_delta128 dispatch (all 32 heads).  Returns (out f32[4096],
-    state_out f32[32*128*128])."""
+    """One k_delta128 dispatch (all 32 heads).  Returns (out dequantized
+    f32[4096], per-element block scales, state_out f32[32*128*128])."""
     n_out = N_HEADS * 128
     n_state = N_HEADS * 128 * 128
     assert len(qkv_conv) == 8192 and len(z) == n_out
     assert len(state) == n_state
-    out = bytearray(n_out * 4)
+    out = bytearray(128 * 40)  # Q8_1: 128 blocks x 40B
     st = bytearray(state)  # in-out segment
     segs = [
         bytes(out),                    # 0 gdn_out
@@ -83,17 +102,18 @@ def _delta128_case(qkv_conv, z, beta_alpha, dt_bias, ssm_a, ssm_norm, state):
     outs, _timing = run_case.run_kernel(
         kernel_bin, segs, kernarg,
         grid_x=N_HEADS * 128, block_x=128, lds_bytes=2048)
-    out_got = list(struct.unpack("<" + "f" * n_out, outs[0][:4 * n_out]))
+    out_got, ds = _dequant_q8_1(bytes(out[:128 * 40]))
     st_got = list(struct.unpack("<" + "f" * n_state,
                                 outs[4][:4 * n_state]))
-    return out_got, st_got
+    return out_got, ds, st_got
 
 
 def _want_all(qkv_conv, z, beta_alpha, dt_bias, ssm_a, ssm_norm, state):
     """ref_gdn_step over all 32 heads; returns (out, state_out)."""
     out, state_out = [], []
+    kmap = ref.gdn_k_head_map(N_HEADS, 16)  # llama.cpp: iq1 = iv1 % neq1
     for hv in range(N_HEADS):
-        hk = hv >> 1
+        hk = kmap[hv]
         q = qkv_conv[hk * 128:(hk + 1) * 128]
         k = qkv_conv[2048 + hk * 128:2048 + (hk + 1) * 128]
         v = qkv_conv[4096 + hv * 128:4096 + (hv + 1) * 128]
@@ -144,13 +164,14 @@ class TestDelta128Parity(unittest.TestCase):
         """S=0 (prefill-like first step): all 32 heads vs ref_gdn_step."""
         qkv_conv, z, ba, dt_bias, ssm_a = _inputs(101)
         state = [0.0] * (N_HEADS * 128 * 128)
-        got, _st = _delta128_case(qkv_conv, z, ba, dt_bias, ssm_a,
-                                  self.ssm_norm, state)
+        got, ds, _st = _delta128_case(qkv_conv, z, ba, dt_bias, ssm_a,
+                                      self.ssm_norm, state)
         want, _w = _want_all(qkv_conv, z, ba, dt_bias, ssm_a,
                              self.ssm_norm, state)
-        err = ref.max_rel_err(got, want)
-        self.assertLess(err, TOLERANCE,
-                        f"max relative error {err} >= {TOLERANCE}")
+        err = max(abs(a - b) / (Q8_LSB_SLACK * d + 1e-6)
+                  for a, b, d in zip(got, want, ds))
+        self.assertLess(err, 1.0,
+                        f"max (Q8_1-normalized) error {err} >= 1.0")
 
     def test_random_state_matches_ref(self):
         """Non-zero state exercises decay + kv_mem + rank-1 update."""
@@ -158,13 +179,14 @@ class TestDelta128Parity(unittest.TestCase):
         rng = random.Random(7)
         state = [rng.gauss(0.0, 0.1)
                  for _ in range(N_HEADS * 128 * 128)]
-        got, st_got = _delta128_case(qkv_conv, z, ba, dt_bias, ssm_a,
-                                     self.ssm_norm, state)
+        got, ds, st_got = _delta128_case(qkv_conv, z, ba, dt_bias, ssm_a,
+                                         self.ssm_norm, state)
         want, want_st = _want_all(qkv_conv, z, ba, dt_bias, ssm_a,
                                   self.ssm_norm, state)
-        err = ref.max_rel_err(got, want)
-        self.assertLess(err, TOLERANCE,
-                        f"out max relative error {err} >= {TOLERANCE}")
+        err = max(abs(a - b) / (Q8_LSB_SLACK * d + 1e-6)
+                  for a, b, d in zip(got, want, ds))
+        self.assertLess(err, 1.0,
+                        f"out (Q8_1-normalized) error {err} >= 1.0")
         # state parity: absolute tolerance (state magnitudes ~0.1, f32)
         st_err = max(abs(a - b) for a, b in zip(st_got, want_st))
         self.assertLess(st_err, 1e-4,

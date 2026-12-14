@@ -105,6 +105,18 @@ class TestGdnRefHandComputed(unittest.TestCase):
                                    places=9)
             self.assertAlmostEqual(s_new[1 * 128 + j], col[1], places=9)
 
+    def test_k_head_mapping_pinned_to_llama_cpp(self):
+        """k_head(hv) = hv % H_k - llama.cpp ggml_compute_forward_gated_
+        delta_net (iq1 = iv1 % neq1) is the authority; guards against the
+        stale `hv >> 1` mapping in gfx1201 verify_unit.py drifting back."""
+        m = ref.gdn_k_head_map(32, 16)
+        self.assertEqual(m, [hv % 16 for hv in range(32)])
+        self.assertEqual(m[:16], list(range(16)))   # identity below H_k
+        self.assertEqual(m[16], 0)                  # hv=16 -> 0 (>>1 would give 8)
+        self.assertEqual(m[31], 15)                 # hv=31 -> 15 (>>1 would give 15 too,
+                                                    # but hv=17: 1 vs 8 differs)
+        self.assertEqual(m[17], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

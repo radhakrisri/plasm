@@ -291,6 +291,18 @@ def _softplus(x):
     return math.log1p(math.exp(x))
 
 
+def gdn_k_head_map(n_v_heads=32, n_k_heads=16):
+    """Gated DeltaNet value-head -> q/k-head mapping: k_head(hv) = hv % H_k.
+
+    Authority: llama.cpp ggml-cpu/ops.cpp ggml_compute_forward_gated_delta_net
+    (iq1 = iv1 % neq1; ik1 = iv1 % nek1), checked in the pinned
+    eval-qwen-llama container - NOT the stale `hv >> 1` in gfx1201
+    verify_unit.py and NOT the kernel comment.  When the reference and an
+    upstream kernel disagree, llama.cpp/ggml decides.
+    """
+    return [hv % n_k_heads for hv in range(n_v_heads)]
+
+
 def ref_gdn_step(q, k, v, z, beta, alpha, dt_bias, ssm_a, ssm_norm, S,
                  eps=1e-6):
     """One Gated DeltaNet step for ONE head; CPU mirror of k_delta128.
