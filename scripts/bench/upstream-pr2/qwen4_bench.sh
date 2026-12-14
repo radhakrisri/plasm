@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Drive the upstream PR #2 qwen4 engine over fixed prompts x reps (S7).
 # Usage inside the container: bash /path/this.sh [bin ...]
+# Reps: REPS=<n> env (default 3, the S7 spike; F5c uses REPS=6 for the
+# >=18-run statistics rule: 3 prompts x 6 reps).
 set -u
 BINS=("${@:-/opt/bin/qwen4_kfd_mtp3}")
+REPS="${REPS:-3}"
 PROMPTS=(
   "Explain in two sentences what a GPU does."
   "The capital of France is"
@@ -10,7 +13,7 @@ PROMPTS=(
 )
 for BIN in "${BINS[@]}"; do
   for pi in 0 1 2; do
-    for r in 1 2 3; do
+    for r in $(seq 1 "$REPS"); do
       echo "===== RUN bin=$BIN prompt=$((pi+1)) rep=$r ====="
       "$BIN" "${PROMPTS[$pi]}" || echo "RUN FAILED bin=$BIN prompt=$((pi+1)) rep=$r"
     done

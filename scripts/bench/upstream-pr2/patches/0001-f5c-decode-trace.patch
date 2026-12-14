@@ -1,0 +1,72 @@
+diff --git a/kernels/gfx1151/qwen4/main.asm b/kernels/gfx1151/qwen4/main.asm
+index e662f3a..3e8dd6b 100644
+--- a/kernels/gfx1151/qwen4/main.asm
++++ b/kernels/gfx1151/qwen4/main.asm
+@@ -67,6 +67,12 @@ m_stats_mtp:    db '  MTP steps: ',0
+ m_stats_acc:    db '  Avg tok/step (x100): ',0
+ m_fail:         db 'QWEN4-KFD FAIL code=0x',0
+ m_nl:           db 10,0
++; -- F5C TRACE (patch 0001): per-MTP-step trace line --
++m_f5c_step:     db 'F5C STEP ',0
++m_f5c_pos:      db ' POS ',0
++m_f5c_toks:     db ' TOKS',0
++m_f5c_k:        db ' K ',0
++m_sp:           db ' ',0
+ 
+ %macro INCBIN_K 2
+ align 64
+@@ -2794,6 +2800,54 @@ _start:
+ %assign _d (_d + 1)
+ %endrep
+ .acc_done:
++    ; === F5C TRACE (patch 0001): one line per MTP verify step ===
++    ; F5C STEP <n> POS <pos> TOKS <t0> <d1>..<dMTP_K> K <accepted>
++    ; Preserves rbx (k), r8 (argmax slot), r12-r15; clobbers only the
++    ; pushed set. print_u64 clobbers rax/rcx/rdx/rsi/rdi, so the token
++    ; loop counter lives in r9d.
++    push rdi
++    push rsi
++    push rdx
++    push rcx
++    push rax
++    push r9
++    push r10
++    push r11
++    lea rdi,[m_f5c_step]
++    call kfd_print_str
++    mov rdi,[mtp_steps]
++    call print_u64
++    lea rdi,[m_f5c_pos]
++    call kfd_print_str
++    mov rdi,r14
++    call print_u64
++    lea rdi,[m_f5c_toks]
++    call kfd_print_str
++    xor r9d,r9d
++.f5c_tok_lp:
++    lea rdi,[m_sp]
++    call kfd_print_str
++    mov eax,[batch_toks+r9*4]
++    mov rdi,rax
++    call print_u64
++    inc r9d
++    cmp r9d,(MTP_K+1)
++    jb .f5c_tok_lp
++    lea rdi,[m_f5c_k]
++    call kfd_print_str
++    mov rdi,rbx
++    call print_u64
++    lea rdi,[m_nl]
++    call kfd_print_str
++    pop r11
++    pop r10
++    pop r9
++    pop rax
++    pop rcx
++    pop rdx
++    pop rsi
++    pop rdi
++    ; === end F5C TRACE ===
+     ; Emit accepted draft tokens d_1..d_k
+     xor ecx,ecx
+ .emit_lp:

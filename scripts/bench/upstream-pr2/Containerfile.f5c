@@ -1,0 +1,48 @@
+# F5c: patched variant of the S7 bench image — upstream PR #2 (pinned SHA
+# 0f3fe70f302f164a11ec9111557cd2838665f95f) + the tracked patch series in
+# scripts/bench/upstream-pr2/patches/, applied at build time.
+#
+# PR #2's code is NEVER committed into this repo and nothing is posted
+# upstream: the only delta between this image and the pristine S7 image is
+# the patch series, which lives in our tree as plain .patch files.
+#
+# Build on a strix host (as the unprivileged user), after the pristine image
+# exists (tag it once, pinning the S7 baseline image id abe7b9136bc4 recorded
+# in docs/gfx1151/baseline-upstream-pr2.md §1):
+#
+#   podman tag localhost/s7-pr2-bench:latest localhost/s7-pr2-bench:s7-pr2
+#   podman build -f scripts/bench/upstream-pr2/Containerfile.f5c \
+#       -t s7-pr2-bench:f5c .
+#
+# Run via scripts/bench/upstream-pr2/run.sh with S7_PR2_IMAGE pointing here:
+#
+#   S7_PR2_IMAGE=localhost/s7-pr2-bench:f5c \
+#     scripts/bench/upstream-pr2/run.sh /opt/bin/qwen4_kfd_f5c "prompt"
+#
+# The patched engine binary is /opt/bin/qwen4_kfd_f5c (MTP_K=3, their
+# default). The pristine /opt/bin/qwen4_kfd_mtp3 stays untouched for A/B
+# comparisons in one container.
+ARG BASE_IMAGE=localhost/s7-pr2-bench:s7-pr2
+FROM ${BASE_IMAGE}
+
+# Apply the series in numeric order; fail the build on the first patch that
+# does not apply cleanly (tests/bench/test_f5c_patches.py proves the same
+# offline against the pinned SHA before we get here).
+COPY scripts/bench/upstream-pr2/patches/ /tmp/f5c-patches/
+
+RUN set -eu; \
+    ls /tmp/f5c-patches/*.patch >/dev/null; \
+    cd /opt/plasm; \
+    for p in /tmp/f5c-patches/*.patch; do \
+        echo "f5c: applying $p"; \
+        git apply --verbose "$p"; \
+    done
+
+WORKDIR /opt/plasm/kernels/gfx1151
+
+# Rebuild only the qwen4 engine (the patched files are under qwen4/); their
+# static verify runs first, as in the pristine build.
+RUN make -C qwen4 verify \
+    && make -C qwen4 clean \
+    && make -C qwen4 all \
+    && cp qwen4/build/qwen4_kfd /opt/bin/qwen4_kfd_f5c
