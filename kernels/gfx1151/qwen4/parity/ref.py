@@ -144,11 +144,22 @@ def ref_gemv_q8_0(W, xq8_1, M, K):
 
 
 def max_rel_err(got, want):
-    """Max relative error |g-w|/max(|w|,1) over corresponding elements."""
+    """Max relative error |g-w|/max(|w|,1) over corresponding elements.
+
+    Any non-finite value (NaN/inf in either input) makes the result +inf, so a
+    parity check `max_rel_err(...) <= tol` can never pass on NaN output: plain
+    `e > worst` is False for NaN and used to swallow it. Lengths must match:
+    zip() truncation used to let a short output pass.
+    """
+    got, want = list(got), list(want)
+    if len(got) != len(want):
+        raise ValueError("max_rel_err: length mismatch got=%d want=%d"
+                         % (len(got), len(want)))
     worst = 0.0
     for g, w in zip(got, want):
-        denom = max(abs(w), 1.0)
-        e = abs(g - w) / denom
+        if not (math.isfinite(g) and math.isfinite(w)):
+            return math.inf
+        e = abs(g - w) / max(abs(w), 1.0)
         if e > worst:
             worst = e
     return worst

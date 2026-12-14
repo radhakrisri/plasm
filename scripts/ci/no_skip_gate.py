@@ -38,7 +38,9 @@ def parse_summary(text):
 
 
 FAIL_BLOCK_RE = re.compile(
-    r"^={50,}\n(FAIL|ERROR): (\S+) \(([^)]*)\)\n-{50,}\n(.*?)(?=^={50,}\n|^-{50,}\nRan |\Z)",
+    # unittest -v prints the test's docstring line (if any) between the
+    # header and the dashes, so allow one optional line there.
+    r"^={50,}\n(FAIL|ERROR): (\S+) \(([^)]*)\)\n(?:[^\n]*\n)??-{50,}\n(.*?)(?=^={50,}\n|^-{50,}\nRan |\Z)",
     re.M | re.S)
 
 
