@@ -85,7 +85,7 @@ def _delta128_case(qkv_conv, z, beta_alpha, dt_bias, ssm_a, ssm_norm, state):
     assert len(qkv_conv) == 8192 and len(z) == n_out
     assert len(state) == n_state
     out = bytearray(128 * 40)  # Q8_1: 128 blocks x 40B
-    st = bytearray(state)  # in-out segment
+    st = bytearray(container.f32_array(state))  # in-out segment
     segs = [
         bytes(out),                    # 0 gdn_out
         container.f32_array(qkv_conv),  # 1 qkv_conv
@@ -102,7 +102,9 @@ def _delta128_case(qkv_conv, z, beta_alpha, dt_bias, ssm_a, ssm_norm, state):
     outs, _timing = run_case.run_kernel(
         kernel_bin, segs, kernarg,
         grid_x=N_HEADS * 128, block_x=128, lds_bytes=2048)
-    out_got, ds = _dequant_q8_1(bytes(out[:128 * 40]))
+    # NOTE: read the RETURNED segment - the host-side `out` bytearray is
+    # never written by the kernel (results come back in outs).
+    out_got, ds = _dequant_q8_1(bytes(outs[0][:128 * 40]))
     st_got = list(struct.unpack("<" + "f" * n_state,
                                 outs[4][:4 * n_state]))
     return out_got, ds, st_got

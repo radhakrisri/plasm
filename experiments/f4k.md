@@ -460,3 +460,11 @@ the only safe path.
     s[22:23] = q_ptr + 8192 (s22/s23 dead after the q load). All other
     offsets (512/1024/1536) fit.
   - nasm -Wall -Werror clean; build/k_delta128.bin 1896 B.
+- **E74 (parity GREEN):** first hw failures were TEST bugs, not kernel
+  bugs: (1) `bytearray(state)` on f64 list -> `container.f32_array`;
+  (2) k_ptr rebuild initially added 8192 to qkv instead of q_ptr (dropped
+  hk*512) - real kernel bug, fixed; (3) test dequantized the host-side
+  zeroed buffer instead of returned `outs[0]`. After fixes: state parity
+  max abs err **4.4e-8**, out Q8_1-normalized err **0.33** (= 0.5 LSB of
+  the block scale, exactly the quantization floor) on ALL 32 heads.
+  `no_skip_gate.py --package tests/gfx1151_hw`: ran=10 skipped=0 PASS.

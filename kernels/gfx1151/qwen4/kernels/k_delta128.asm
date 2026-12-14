@@ -95,8 +95,8 @@ times (256 - 64) db 0
     ; rebuild s[22:23] = q_ptr + 8192 (s22/s23 are dead after this point).
     R4_S_MOV_B32_LIT     22, 8192
     R4_S_MOV_B32         23, R_IMM(0)
-    R4_S_ADD_CO_U32      22, 6, 22
-    R4_S_ADD_CO_CI_U32   23, 7, 23                  ; s[22:23] = k_ptr
+    R4_S_ADD_CO_U32      22, 24, 22
+    R4_S_ADD_CO_CI_U32   23, 25, 23                  ; s[22:23] = k_ptr
     R11_GLOBAL_LOAD_SADDR_B32 2, 20, 22             ; v2 = k[j]
     R11_S_WAITCNT_VM     0
 
