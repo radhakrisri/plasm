@@ -493,3 +493,11 @@ the only safe path.
   R_IMM(40) at k_gemv_q8.asm:81) and an explicit clamp. The GEMV dot
   consumes d*qs only (dequant_x_q8_1 ignores s), so no representation
   difference changes GEMV results within plasm. Cited in ref.py.
+- **E77 (PR #49 CI):** merge of origin/gfx1151-integration into f4-gdn
+  resolved cleanly (ref.py/f4k.md: keep-ours; inc/test auto-merged as
+  union incl. F3 RSRC1 0xE0AF0000). First gpu-job run failed
+  ran=10 failures=1 in ~1.2 s with the failing name swallowed by
+  no_skip_gate.py; identical tree re-verified twice on strix-2 (working
+  dir + fresh checkout, 10/10 OK) and a --failed CI rerun was fully
+  green -> transient (GPU contention window), not a code defect.
+  PR #49 green: offline + gpu + ci-ok pass.
