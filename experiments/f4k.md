@@ -367,3 +367,12 @@ the only safe path.
   in $(KERN_BIN)` loop; `PATH=/opt/rocm/llvm/bin:$PATH make -C
   kernels/gfx1151/qwen4 verify` → 3x "RDNA VERIFY PASS" (k_rmsnorm,
   k_qk_norm_rope, k_touch) + k_run/stub_runner readelf checks clean.
+- **E62:** CI `offline` no-skip gate failed on the two parity classes: they
+  skip when `/srv/plasm/models` is absent (hosted runner has no model dir).
+  Coordinator decision: hardware tests (model and/or /dev/kfd) live in
+  `tests/gfx1151_hw/`, gated by the CI **gpu** job; offline keeps the strict
+  gate on `tests/gfx1151`. `git mv` both parity tests there (+`__init__.py`;
+  `parents[2]` REPO_ROOT import still valid), doc reference updated in
+  `docs/gfx1151/isa-delta.md`. strix-2: gate `tests/gfx1151` → ran=52
+  skipped=0 PASS; gate `tests/gfx1151_hw` under flock → ran=6 skipped=0 PASS.
+  ci.yml change is owned by F3 (PR #37), cherry-pick pending.
