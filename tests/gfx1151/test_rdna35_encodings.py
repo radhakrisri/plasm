@@ -566,6 +566,65 @@ class TestRdna35Gfx11Encodings(unittest.TestCase):
             with self.subTest(case=nasm_call):
                 self.check(nasm_call, llvm_src)
 
+    # --- F4/M2: v_mov_b32_dpp (DPP) golden pins -----------------------------
+    # The GDN/GQA fast-kernel ports use raw 16-bit DPP control words; these
+    # pins tie each control word used by the ports to the llvm-mc modifier
+    # name that produces it.  src0 is 8-bit (VGPR implied - no R_VSRC bit).
+    # ctrl 0x0000 (row-0 broadcast prefetch, used 3x in gfx1201
+    # k_delta128_b4_fast) has NO llvm-mc modifier name (row_shr:0 is
+    # rejected), so its macro bytes are pinned as a literal; encdiff 4.1
+    # verified the v_mov_b32_dpp decode is identical on gfx1151.
+    def test_v_mov_b32_dpp(self):
+        cases = (
+            ("R11_V_MOV_B32_DPP 8, 16, 0x0111", "v_mov_b32_dpp v8, v16, row_shr:1"),
+            ("R11_V_MOV_B32_DPP 8, 16, 0x00B1", "v_mov_b32_dpp v8, v16, quad_perm:[1,0,3,2]"),
+            ("R11_V_MOV_B32_DPP 8, 16, 0x004E", "v_mov_b32_dpp v8, v16, quad_perm:[2,3,0,1]"),
+            ("R11_V_MOV_B32_DPP 8, 16, 0x0164", "v_mov_b32_dpp v8, v16, row_xmask:4"),
+            ("R11_V_MOV_B32_DPP 8, 16, 0x0168", "v_mov_b32_dpp v8, v16, row_xmask:8"),
+        )
+        for nasm_call, llvm_src in cases:
+            with self.subTest(case=nasm_call):
+                self.check(nasm_call, llvm_src)
+        # ctrl 0x0000: literal pin (no llvm-mc modifier name exists).
+        self.assertEqual(
+            nasm_assemble("    R11_V_MOV_B32_DPP 8, 16, 0x0000\n"),
+            bytes.fromhex("fa02107e100000ff"))
+
+    # --- F4/M2: VOPD dual-issue golden pins ---------------------------------
+    # 8-byte VOPPD32 encoding is identical gfx12 -> gfx1151 (encdiff 4.1,
+    # llvm-mc agrees byte-for-byte on both targets).  llvm-mc syntax puts
+    # the two halves after `::`, each repeating the mnemonic.
+    # PORTING HAZARD found while pinning: llvm-mc gfx1151 rejects
+    # `v_dual_* v12, v7, v12 :: v_dual_* v13, v7, v13` with "src0 operands
+    # must use different VGPR banks" - gfx1201's llvm-mc accepts it.  The
+    # gfx1201 k_delta128_b4_fast uses src0=v7 in BOTH halves (2 call
+    # sites); the gfx1151 port must move srcY0 to a different bank.
+    def test_v_dual_mul_f32(self):
+        cases = (
+            ("R11_V_DUAL_MUL_F32 0, R_VSRC(2), 3, 1, R_VSRC(5), 6",
+             "v_dual_mul_f32 v0, v2, v3 :: v_dual_mul_f32 v1, v5, v6"),
+            ("R11_V_DUAL_MUL_F32 8, R_VSRC(16), 17, 9, R_VSRC(18), 19",
+             "v_dual_mul_f32 v8, v16, v17 :: v_dual_mul_f32 v9, v18, v19"),
+            ("R11_V_DUAL_MUL_F32 12, R_VSRC(7), 12, 13, R_VSRC(8), 13",
+             "v_dual_mul_f32 v12, v7, v12 :: v_dual_mul_f32 v13, v8, v13"),
+        )
+        for nasm_call, llvm_src in cases:
+            with self.subTest(case=nasm_call):
+                self.check(nasm_call, llvm_src)
+
+    def test_v_dual_fmac_f32(self):
+        cases = (
+            ("R11_V_DUAL_FMAC_F32 0, R_VSRC(2), 3, 1, R_VSRC(5), 6",
+             "v_dual_fmac_f32 v0, v2, v3 :: v_dual_fmac_f32 v1, v5, v6"),
+            ("R11_V_DUAL_FMAC_F32 8, R_VSRC(16), 17, 9, R_VSRC(18), 19",
+             "v_dual_fmac_f32 v8, v16, v17 :: v_dual_fmac_f32 v9, v18, v19"),
+            ("R11_V_DUAL_FMAC_F32 12, R_VSRC(7), 12, 13, R_VSRC(8), 13",
+             "v_dual_fmac_f32 v12, v7, v12 :: v_dual_fmac_f32 v13, v8, v13"),
+        )
+        for nasm_call, llvm_src in cases:
+            with self.subTest(case=nasm_call):
+                self.check(nasm_call, llvm_src)
+
     # --- R11_KERNEL_DESC: 64-byte HSA kernel descriptor --------------------
     # The descriptor is data (arch-neutral layout), but its resource fields
     # must match what the ROCm toolchain emits for gfx1151 or the GPU can

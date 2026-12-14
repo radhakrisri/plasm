@@ -404,3 +404,35 @@ the only safe path.
 - **E67 (RED, strix-2):** tests/gfx1151_hw/test_delta128_parity.py (2 tests:
   zero-state + random-state, all 32 heads, real blk.0.ssm_norm.weight) ->
   `AssertionError: k_delta128.bin not built` — committed red per TDD.
+
+## M2 — toolchain gap: DPP + VOPD macros (branch radhakrisri/f4-gdn)
+
+- **E68 (probe, strix-2, llvm-mc 24.0.0git gfx1151):** inventory of the six
+  gfx12 macros with no gfx11.inc equivalent:
+  - `v_mov_b32_dpp` — SUPPORTED; `row_shr:1` -> `fa 02 .. 7e 10 11 01 ff`
+    (ctrl 0x0111), `quad_perm:[1,0,3,2]` -> ctrl 0x00B1,
+    `quad_perm:[2,3,0,1]` -> 0x004E, `row_xmask:4` -> 0x0164,
+    `row_xmask:8` -> 0x0168. Byte-identical to the gfx12 macro formula.
+  - `v_min/max_num_f32_e32` — ABSENT on gfx1151 (llvm-mc: "instruction not
+    supported"); port maps NUM -> classic `R11_V_MIN/MAX_F32_E32` (already
+    golden-pinned; isa-delta 4.8 NaN-semantics note applies).
+  - `v_dual_mul_f32` / `v_dual_fmac_f32` (VOPD) — SUPPORTED but llvm-mc
+    syntax is `v_dual_mul_f32 vX, s0, s1 :: v_dual_mul_f32 vY, s0, s1`
+    (mnemonic repeated after `::`); 6-scalar-operand form is rejected.
+    Encodings identical gfx1201 vs gfx1151 for the same operands.
+- **E69 (finding):** VOPD src0 bit[8] = VGPR/SGPR selector (same convention
+  as R11_V_MIN/MAX; srcX1/srcY1 are plain 8-bit). Macro bytes with
+  R_VSRC operands match llvm-mc exactly, e.g.
+  `(0, R_VSRC(2), 3, 1, R_VSRC(5), 6)` -> `02 07 c6 c8 05 0d 00 00`.
+- **E70 (PORTING HAZARD):** llvm-mc gfx1151 rejects
+  `v_dual_* v12, v7, v12 :: v_dual_* v13, v7, v13` — "src0 operands must
+  use different VGPR banks" — while gfx1201's llvm-mc ACCEPTS it. gfx1201
+  `k_delta128_b4_fast.asm` uses src0=v7 in both halves at 2 call sites;
+  the gfx1151 port must move srcY0 to a different bank (or HW behaviour
+  must be verified on-device; assembler rejects the same-bank form).
+- **E71 (GREEN, strix-2):** added `R11_V_MOV_B32_DPP`, `R11_V_DUAL_MUL_F32`,
+  `R11_V_DUAL_FMAC_F32` to toolchain/rdna35_gfx11.inc + 3 golden test
+  methods (5+3+3 cases, ctrl-0x0000 pinned as literal — llvm-mc has no
+  modifier name for row_shr:0) ->
+  `LLVM_MC=... python3 -m unittest tests.gfx1151.test_rdna35_encodings`
+  **Ran 24 tests OK**; no-skip gate tests/gfx1151: **ran=60 skipped=0 PASS**.
