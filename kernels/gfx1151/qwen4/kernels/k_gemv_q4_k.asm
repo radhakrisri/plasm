@@ -182,10 +182,14 @@ times (256 - 64) db 0
     R4_V_LSHRREV_B32_E32 3, R_IMM(2), 0              ; v3 = lane >> 2      (0..7)
     R4_V_AND_B32_E32     3, 30, 3                    ; v3 = (lane>>2)&0xFE = 2c
     R4_V_MUL_LO_U32      4, R_VSRC(3), R_IMM(40)     ; v4 = 80c
+    R4_V_LSHLREV_B32_E32 36, R_IMM(2), 0              ; v36 = 4*lane
+    R4_V_ADD_NC_U32_E32  36, R_IMM(16), 36            ; v36 = 4*lane + 16 (qs off;
+                                                     ; must be 4*lane, NOT 4bl —
+                                                     ; 4bl made every bl group
+                                                     ; load chunk 0's qs dword)
     R4_V_LSHLREV_B32_E32 6, R_IMM(2), 0              ; v6 = 4*lane
     R4_V_AND_B32_E32     6, 31, 6                    ; v6 = 4*(lane&7) = 4bl
     R4_V_ADD_NC_U32_E32  5, R_VSRC(4), 6             ; v5 = 80c + 4bl (qx base)
-    R4_V_ADD_NC_U32_E32  36, R_IMM(16), 6            ; v36 = 4*lane + 16 (qs off)
     R4_V_MOV_B32_E32     6, R_IMM(0)                 ; v6 = 0 (vaddr for +0 loads)
 
 .blk_loop:
