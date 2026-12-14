@@ -15,6 +15,8 @@ import struct
 import time
 import numpy as np
 
+import df_refdump
+
 
 def load_safetensors_hdr(path):
     with open(path, "rb") as f:
@@ -273,23 +275,30 @@ def main():
     xf_bf16, hp_bf16, _, _ = run_dflash2(w_bf16, taps_ctx, emb_block)
     print(f"  BF16 done in {time.time()-t0:.2f}s | x_final norm={np.linalg.norm(xf_bf16):.4f}")
 
+    xf_q8 = hp_q8 = None
     if args.q8 and os.path.exists(args.q8):
         w_q8 = load_weights_from_packed(args.q8)
         xf_q8, hp_q8, _, _ = run_dflash2(w_q8, taps_ctx, emb_block)
         print(f"  Q8_0 vs BF16: x_final cos={cosine_sim(xf_bf16, xf_q8):.6f}, max_diff={np.max(np.abs(xf_bf16-xf_q8)):.5f} | hp cos={cosine_sim(hp_bf16, hp_q8):.6f}")
 
+    xf_q4 = hp_q4 = None
     if args.q4 and os.path.exists(args.q4):
         w_q4 = load_weights_from_packed(args.q4)
         xf_q4, hp_q4, kr_q4, vr_q4 = run_dflash2(w_q4, taps_ctx, emb_block)
         print(f"  Q4_0 vs BF16: x_final cos={cosine_sim(xf_bf16, xf_q4):.6f}, max_diff={np.max(np.abs(xf_bf16-xf_q4)):.5f} | hp cos={cosine_sim(hp_bf16, hp_q4):.6f}")
-        if args.dump_dir:
-            os.makedirs(args.dump_dir, exist_ok=True)
-            taps_ctx.tofile(os.path.join(args.dump_dir, "taps_ctx.f32"))
-            emb_block.tofile(os.path.join(args.dump_dir, "emb_block.f32"))
-            xf_q4.tofile(os.path.join(args.dump_dir, "ref_xf_q4.f32"))
-            hp_q4.tofile(os.path.join(args.dump_dir, "ref_hp_q4.f32"))
-            xf_bf16.tofile(os.path.join(args.dump_dir, "ref_xf_bf16.f32"))
-            print(f"  Dumped golden test tensors to {args.dump_dir}")
+
+    if args.dump_dir:
+        # Dump set is independent of q4 (F6a M2): BF16 refs always, Q8/Q4 when computed.
+        arrays = {"taps_ctx.f32": taps_ctx, "emb_block.f32": emb_block,
+                  "ref_xf_bf16.f32": xf_bf16, "ref_hp_bf16.f32": hp_bf16}
+        if xf_q8 is not None:
+            arrays["ref_xf_q8.f32"] = xf_q8
+            arrays["ref_hp_q8.f32"] = hp_q8
+        if xf_q4 is not None:
+            arrays["ref_xf_q4.f32"] = xf_q4
+            arrays["ref_hp_q4.f32"] = hp_q4
+        written = df_refdump.write_dumps(args.dump_dir, arrays)
+        print(f"  Dumped golden test tensors to {args.dump_dir}: {', '.join(written)}")
 
 
 if __name__ == "__main__":

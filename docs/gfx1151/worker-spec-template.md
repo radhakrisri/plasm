@@ -42,7 +42,7 @@ finished in 90 min is two milestones.>
   `user.*` keys (the E1 evaluation had a worker leave `user.name=t` in the
   shared config; `hooks/pre-commit` now rejects such commits, and
   `scripts/orchestration/watchdog.py --fix-config` reverts them).
-- **Experiment log (mandatory):** keep `EXPERIMENTS.md` at the repo root —
+- **Experiment log (mandatory):** keep `experiments/<task>.md` (one file per task; see `experiments/README.md`; never edit another task's file) —
   one entry per thing verified by running it:
   - **hypothesis** — what you believe will happen,
   - **command** — the exact command line,
@@ -78,5 +78,5 @@ GPU lock, secrets.>
 - [ ] The task says which host(s) it runs on and whether it needs the GPU
       lock (`flock /srv/plasm/gpu.lock`).
 - [ ] The known-correct answer (if any) is recorded, so scoring is objective.
-- [ ] `EXPERIMENTS.md` and test-isolation rules are in the task text (workers
+- [ ] The experiment log path (`experiments/<task>.md`) and test-isolation rules are in the task text (workers
       drift without them; the watchdog enforces the log, not the reasoning).
