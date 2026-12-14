@@ -113,3 +113,69 @@ sizes for thousands of sites, not just the LM head.
     $ python3 -m unittest tests.gfx1151.test_qwen4_engine
     Ran 24 tests in 0.078s
     OK
+
+---
+
+## E3 — M2a/M2c: the 27.8 ms is NOT launch cost — an empty kernel runs the same graph 28x faster
+
+**Hypothesis:** if F4-host's "workgroup-launch bound" reading is right, a
+kernel that does *nothing* (`s_endpgm` only) should cost about the same as
+`k_touch` (~27.8 ms/token), since both launch the same 1.01M workgroups.
+If instead most of the 27.8 ms is per-workgroup *work* (kernarg loads +
+WG-0 store), the empty kernel will be far faster. Also: does the arena's
+CPU-cacheability matter? (uncached vs cached GTT.)
+
+**New code (this commit):** `kernels/k_empty.asm` (descriptor + `s_endpgm`),
+`kernels/k_load.asm` (k_touch's two scalar kernarg loads + `s_waitcnt`, no
+store — splits load latency from store cost), `stub_runner` flags
+`nocheck` (skip verify; for storing nothing) and `cached` (arena without
+`KFD_MEM_UNCACHED`, 0xE4000002), plus `engine/scale_graph.py` for the M2b
+sweep (unit-tested, red: ModuleNotFoundError → green: 7 tests OK).
+
+**Commands (strix-1, all under `flock /srv/plasm/gpu.lock`, 64 steps):**
+
+    cd ~/work/ctx_12314d0cf0d8/kernels/gfx1151/qwen4
+    ./build/stub_runner build/graph.bin build/k_touch.bin 64
+    ./build/stub_runner build/graph.bin build/k_empty.bin 64 nocheck
+    ./build/stub_runner build/graph.bin build/k_touch.bin 64 cached
+    ./build/stub_runner build/graph.bin build/k_empty.bin 64 nocheck,cached
+
+**Output:**
+
+    baseline k_touch  uncached: us_per_token_median=27785 verify=OK
+    k_empty           uncached: us_per_token_median=  985 verify=SKIP
+    k_touch           cached:   us_per_token_median=27826 verify=OK arena=cached
+    k_empty           cached:   us_per_token_median=  984 verify=SKIP arena=cached
+
+**Conclusion:** the empty kernel runs the full 1157-dispatch / 1.01M-WG graph
+in **985 µs/token — 28x faster** than k_touch. Workgroup *launch* therefore
+costs ≈1 ns/WG (985 µs / 1.01M WG, upper bound), not the 27.5 ns/WG F4-host
+inferred. F4-host's two-point decomposition was invalid: it differed the
+*k_touch* graph at two geometries, attributing k_touch's per-WG **memory
+work** (two uncached-GTT scalar kernarg loads per WG + WG-0 store) to
+launch. CPU-cacheability of the arena is irrelevant (±0.2 %). The 27.8
+ms/token "dispatch overhead floor" is an artifact of the stub kernel, not a
+ceiling on real decode.
+
+## E4 — M2a cont.: kernarg loads are cheap; the WG-0 store path costs 25.8 ns per WG *graph-wide*
+
+**Hypothesis:** k_touch's extra cost vs k_empty is its two GTT kernarg loads
+(per-WG). If so, `k_load` (same loads, no store) should be ≈27 ms/token.
+
+**Command (strix-1):**
+
+    python3 ../../../toolchain/rdna.py --arch gfx1151 --skip-desc 256 build/k_load.bin
+    flock /srv/plasm/gpu.lock ./build/stub_runner build/graph.bin build/k_load.bin 64 nocheck
+
+**Output:**
+
+    RDNA VERIFY PASS: k_load.bin (24 bytes, 0 invalid instructions on gfx1151)
+    F4H_STUB sites=1157 steps=64 dispatches=74048 us_per_token_median=1149
+        us_per_dispatch=0 total_ms=77 verify=SKIP
+
+**Conclusion:** k_load = 1149 µs/token vs k_touch 27785 µs — the two scalar
+kernarg loads cost only ~164 µs/token (0.16 ns/WG). The remaining 26.6 ms
+(25.8 ns/WG graph-wide) comes from the part of k_touch that only workgroup 0
+executes (tgid read + branch + scratch store), yet it scales with the TOTAL
+workgroup count — counter-intuitive; isolated further in E5 (k_nostore) and
+the M2b sweep (E6).

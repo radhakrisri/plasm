@@ -2,8 +2,13 @@
  * kernels/gfx1151/qwen4/stub_runner.c - F4-host M4 dispatch-graph runner
  * (gfx1151 / strix-2, zero-libc, links ../build/kfd.o)
  *
- * Usage: stub_runner <graph.bin> <k_touch.bin> <ndisp>
+ * Usage: stub_runner <graph.bin> <k_touch.bin> <ndisp> [flags]
  *
+ *   flags      optional comma-separated list (F5a M2):
+ *                nocheck — skip the scratch verify pass (for kernels that
+ *                          store nothing, e.g. k_empty);
+ *                cached  — allocate the arena without KFD_MEM_UNCACHED
+ *                          (cached GTT CPU mapping; GPU side unchanged).
  *   graph.bin    one decode step's dispatch sequence, written by
  *                `python3 -m kernels.gfx1151.qwen4.engine.graph --bin ...`
  *                Layout: u32 magic 'F4H1', u32 n_sites, then n_sites records
@@ -106,6 +111,7 @@ extern void kfd_print_str(const char *s);
 extern void kfd_print_u32(const char *label, u32 value);
 
 #define KFD_ALLOC_GTT_EXEC 0xE6000002u
+#define KFD_ALLOC_GTT_EXEC_CACHED 0xE4000002u /* GTT_EXEC minus UNCACHED */
 
 /* ---- tiny output helpers --------------------------------------------------- */
 static void out(const char *s) { kfd_print_str(s); }
@@ -184,6 +190,8 @@ void run_main(int argc, char **argv)
 {
     struct site *sites;
     u32 n_sites, ndisp;
+    u32 alloc_flags = KFD_ALLOC_GTT_EXEC;
+    int nocheck = 0;
     long gsz;
     long blob_sz;
     u64 d, i, D, arena_sz, ka_bytes, scr_bytes, scr_off;
@@ -193,7 +201,7 @@ void run_main(int argc, char **argv)
     u64 total_ns, med_ns;
 
     if (argc < 4) {
-        out("usage: stub_runner <graph.bin> <k_touch.bin> <ndisp>\n");
+        out("usage: stub_runner <graph.bin> <k_touch.bin> <ndisp> [flags]\n");
         sys1(SYS_exit_group, 1);
         return;
     }
@@ -231,6 +239,32 @@ void run_main(int argc, char **argv)
             fail(1);
     }
 
+    /* -- optional flags (argv[4]): nocheck, cached -- */
+    if (argc >= 5) {
+        const char *p = argv[4];
+        for (;;) {
+            const char *comma;
+            long n;
+            if (p[0] == '\0')
+                break;
+            comma = p;
+            while (*comma && *comma != ',')
+                comma++;
+            n = comma - p;
+            if (n == 7 && p[0]=='n' && p[1]=='o' && p[2]=='c' &&
+                p[3]=='h' && p[4]=='e' && p[5]=='c' && p[6]=='k')
+                nocheck = 1;
+            else if (n == 6 && p[0]=='c' && p[1]=='a' && p[2]=='c' &&
+                     p[3]=='h' && p[4]=='e' && p[5]=='d')
+                alloc_flags = KFD_ALLOC_GTT_EXEC_CACHED;
+            else
+                fail(1);
+            if (*comma == '\0')
+                break;
+            p = comma + 1;
+        }
+    }
+
     /* -- k_touch.bin -- */
     blob_sz = read_whole(argv[2], blob, (long)sizeof(blob));
     if (blob_sz <= 0)
@@ -246,7 +280,7 @@ void run_main(int argc, char **argv)
     scr_off = (KA_OFF + ka_bytes + 0xFFFF) & ~0xFFFFULL;
     arena_sz = scr_off + scr_bytes + 0x10000;
     arena_sz = (arena_sz + 0xFFFF) & ~0xFFFFULL;
-    arena = (u64)kfd_alloc(arena_sz, KFD_ALLOC_GTT_EXEC);
+    arena = (u64)kfd_alloc(arena_sz, alloc_flags);
     if (arena == 0)
         fail(4);
 
@@ -312,6 +346,8 @@ void run_main(int argc, char **argv)
     med_ns = step_ns[ndisp / 2];
 
     /* -- verify: scratch(d)[tid] == tag(d) for tid < block_x, else 0 -- */
+    if (nocheck)
+        goto report;
     for (d = 0; d < D; d++) {
         u32 *scr = (u32 *)(scr_va + d * SCRATCH_PER);
         u32 want;
@@ -344,6 +380,7 @@ void run_main(int argc, char **argv)
     }
 
     /* -- report -- */
+report:
     out("F4H_STUB sites=");
     put_num(n_sites);
     out(" steps=");
@@ -356,7 +393,9 @@ void run_main(int argc, char **argv)
     put_num(med_ns / n_sites / 1000);
     out(" total_ms=");
     put_num(total_ns / 1000000);
-    out(" verify=OK\n");
+    out(nocheck ? " verify=SKIP" : " verify=OK");
+    out((alloc_flags == KFD_ALLOC_GTT_EXEC_CACHED) ? " arena=cached" : "");
+    out("\n");
 
     kfd_fini();
     sys1(SYS_exit_group, 0);
