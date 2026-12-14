@@ -121,7 +121,7 @@ def _git_push(args, cwd):
     if not refspec.split(":", 1)[-1].startswith("refs/heads/wip/"):
         raise ValueError("watchdog only pushes refs/heads/wip/*: %r" % refspec)
     env = {k: v for k, v in os.environ.items() if k not in HOOK_ENV_KEYS}
-    return subprocess.run(["git", "-C", cwd, "push", "--no-verify"] + args,
+    return subprocess.run(["git", "-C", cwd, "push", "--no-verify", "--force"] + args,
                           env=env, capture_output=True, text=True)
 
 
@@ -378,7 +378,7 @@ def checkpoint_wip(worker, now, execute=False):
         return []
     wip_ref = "refs/heads/wip/%s" % branch
     command = ('stash=$(git -C %s stash create) && [ -n "$stash" ] && '
-               'git -C %s push --no-verify origin "$stash:%s"' % (worktree, worktree, wip_ref))
+               'git -C %s push --no-verify --force origin "$stash:%s"' % (worktree, worktree, wip_ref))
     action = {
         "type": "wip-checkpoint", "dispatch_id": dispatch_id,
         "severity": "info", "command": command,

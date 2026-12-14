@@ -505,6 +505,9 @@ class WipPushEnvTests(unittest.TestCase):
             watchdog.subprocess.run = real_run
         cmd, env = calls[0]
         self.assertIn("--no-verify", cmd)
+        # snapshots are stash commits, never descendants of the previous
+        # snapshot: the wip ref must be overwritten, or the 2nd one is rejected
+        self.assertIn("--force", cmd)
         self.assertNotEqual(env.get("GIT_CONFIG_GLOBAL"), os.devnull)
         self.assertNotIn("GIT_DIR", env)
         refspec = cmd[-1]
