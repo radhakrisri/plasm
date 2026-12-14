@@ -840,12 +840,17 @@
 ; semantics on gfx1151 (the 544 gfx12 call sites must be re-verified for sign
 ; handling in F3).  Verified byte-for-byte against llvm-mc gfx1151.
 ;   dw0 = 0xCC164000 | dst
-;   dw1 = 0x7C020100 | (src2 << 18) | (src1 << 9) | src0
-;   fields: src0=bits[7:0], src1=bits[16:9], src2=bits[25:18]; the base
-;   carries constant 1-bits at 8, 17 and 26.
+;   dw1 = 0x78000000 | (src2 << 18) | (src1 << 9) | src0
+;   fields are full 9-bit VOP3P source operands: src0=bits[8:0],
+;   src1=bits[17:9], src2=bits[26:18]. Pass R_VSRC(v) for a VGPR and
+;   R_IMM(n) for an inline int constant.
+;   HAZARD (fixed 2026-12-14): this macro used to hard-set the VGPR bit of
+;   every field (base 0x7C020100) and mask with & 0xFF, so R_IMM(0) (=128)
+;   encoded as v128, an unallocated register. k_gemv_q8 therefore accumulated
+;   onto garbage and returned NaN. Golden-pinned vs llvm-mc gfx1151.
 %macro R4_V_DOT4_I32_I8 4           ; vdst, src0(i8x4), src1(i8x4), src2(i32)
     dd (0xCC164000 | ((%1) & 0xFF))
-    dd (0x7C020100 | (((%4) & 0xFF) << 18) | (((%3) & 0xFF) << 9) | ((%2) & 0xFF))
+    dd (0x78000000 | (((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
 %endmacro
 
 

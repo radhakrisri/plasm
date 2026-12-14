@@ -233,6 +233,22 @@ class TestRef(unittest.TestCase):
         e = ref.max_rel_err([1.1], [1.0])
         self.assertAlmostEqual(e, 0.1, places=6)
 
+    def test_max_rel_err_never_swallows_nan_or_inf(self):
+        # NaN > worst is False, so a naive max silently ignored NaN outputs and
+        # parity tests passed on all-NaN kernels (found by F3/F5b, 2026-12-14).
+        import math
+        for bad in (float("nan"), float("inf"), -float("inf")):
+            e = ref.max_rel_err([1.0, bad, 2.0], [1.0, 1.0, 2.0])
+            self.assertTrue(math.isinf(e) or math.isnan(e), (bad, e))
+            self.assertFalse(e <= 1e-3)
+        # a NaN in the reference is also an error, not a pass
+        self.assertFalse(ref.max_rel_err([1.0], [float("nan")]) <= 1e-3)
+
+    def test_max_rel_err_rejects_length_mismatch(self):
+        # zip() truncation let a short output pass against a long reference
+        with self.assertRaises(ValueError):
+            ref.max_rel_err([1.0], [1.0, 2.0])
+
 
 if __name__ == "__main__":
     unittest.main()

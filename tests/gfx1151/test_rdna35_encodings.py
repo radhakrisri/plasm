@@ -474,10 +474,18 @@ class TestRdna35Gfx11Encodings(unittest.TestCase):
         pinned bytes below were verified against ROCm LLVM 24 on strix-1.
         """
         cases = (
-            ("R4_V_DOT4_I32_I8 1, 2, 3, 4",         "014016CC0207127C"),
-            ("R4_V_DOT4_I32_I8 0, 0, 0, 0",         "004016CC0001027C"),
-            ("R4_V_DOT4_I32_I8 10, 100, 200, 250",  "0A4016CC6491EB7F"),
-            ("R4_V_DOT4_I32_I8 255, 254, 253, 252", "FF4016CCFEFBF37F"),
+            # Sources are full 9-bit VOP3P operands (R_VSRC(v) = VGPR,
+            # R_IMM(n) = inline int constant), like every kernel call site.
+            ("R4_V_DOT4_I32_I8 1, R_VSRC(2), R_VSRC(3), R_VSRC(4)",         "014016CC0207127C"),
+            ("R4_V_DOT4_I32_I8 0, R_VSRC(0), R_VSRC(0), R_VSRC(0)",         "004016CC0001027C"),
+            ("R4_V_DOT4_I32_I8 10, R_VSRC(100), R_VSRC(200), R_VSRC(250)",  "0A4016CC6491EB7F"),
+            ("R4_V_DOT4_I32_I8 255, R_VSRC(254), R_VSRC(253), R_VSRC(252)", "FF4016CCFEFBF37F"),
+            # Inline-constant accumulator (llvm-mc gfx1151, measured on strix-1:
+            # 'v_dot4_i32_i8 v22, v18, v16, 0' = 16 40 16 cc 12 21 02 7a). The old
+            # macro hard-set the VGPR bit and emitted ...7e = v128 (unallocated),
+            # which is why k_gemv_q8 returned NaN.
+            ("R4_V_DOT4_I32_I8 22, R_VSRC(18), R_VSRC(16), R_IMM(0)",       "164016CC1221027A"),
+            ("R4_V_DOT4_I32_I8 22, R_VSRC(18), R_VSRC(16), R_VSRC(128)",    "164016CC1221027E"),
         )
         for nasm_call, golden_hex in cases:
             with self.subTest(case=nasm_call):

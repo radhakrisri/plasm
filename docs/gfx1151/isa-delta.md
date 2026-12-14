@@ -425,3 +425,17 @@ remaining gate is our own descriptor + PM4 dispatch path (S2, #5).
   `rocminfo`) — all encoding claims in this doc were verified there.
 - Generated tables: [`inventory-generated.md`](inventory-generated.md),
   [`encdiff-generated.md`](encdiff-generated.md).
+### Hazard: LGKM-only s_waitcnt after global loads (fixed 2026-12-14)
+On gfx11, global/buffer loads are counted by **VMcnt**; `s_waitcnt lgkmcnt(0)`
+covers only scalar/LDS/constant loads. `k_gemv_q8` waited `R11_S_WAITCNT_LGKM 0`
+after its six global loads and computed on registers whose loads hadn't
+landed (NaN on every row). Rule: the first wait after a global load must
+include VM (`R11_S_WAITCNT_VM` or `_VMLGKM`). Enforced by
+`scripts/ci/lint_waitcnt.py` in the offline CI job.
+
+### Hazard: R4_V_DOT4_I32_I8 forced every source to a VGPR (fixed 2026-12-14)
+The macro's base `0x7C020100` hard-set the VGPR bit of all three 9-bit VOP3P
+source fields and masked operands with `& 0xFF`, so an inline-constant
+accumulator `R_IMM(0)` encoded as **v128** (llvm-mc: `…02 7e` instead of
+`…02 7a`). The macro now takes full 9-bit operands (`R_VSRC(v)`, `R_IMM(n)`),
+golden-pinned against llvm-mc gfx1151.

@@ -81,6 +81,11 @@ jobs:
       - name: No-skip gate (gfx1151 golden tests must actually run)
         run: python3 scripts/ci/no_skip_gate.py --package tests/gfx1151
 
+      # gfx11 global loads count on VMcnt; an LGKM-only wait after one let
+      # k_gemv_q8 compute on unloaded registers (NaN). Mechanical check.
+      - name: Kernel s_waitcnt lint (no LGKM-only wait after global loads)
+        run: python3 scripts/ci/lint_waitcnt.py
+
   gpu:
     name: gpu (self-hosted gfx1151)
     # Only when the repo variable GPU_CI is on, and only for pushes or

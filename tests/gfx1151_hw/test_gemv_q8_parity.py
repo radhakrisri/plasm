@@ -112,6 +112,24 @@ class TestGemvQ8Parity(unittest.TestCase):
         self.assertLess(err, TOLERANCE,
                         f"max relative error {err} >= {TOLERANCE}")
 
+    def test_q8_gemv_synthetic_weights(self):
+        """Valid synthetic Q8_0 weights (deterministic): real tensors can mask
+        bugs (k_gemv_q8 returned NaN everywhere while real-weight tests passed
+        under a NaN-blind checker). Varied f16 scales and full-range i8 qs,
+        M=34 (odd, exercises the row1 clamp), K=1024."""
+        M, K = 34, 1024
+        rnd = random.Random(1234)
+        W = bytearray()
+        for _ in range(M):
+            for _ in range(K // 32):
+                W += struct.pack("<e", rnd.choice((0.003, 0.01, -0.02, 0.05)))
+                W += struct.pack("<32b", *[rnd.randint(-127, 127) for _ in range(32)])
+        got, want = self._run_case(M, K, bytes(W), seed=99)
+        self.assertEqual(len(got), M)
+        err = ref.max_rel_err(got, want)
+        self.assertLess(err, TOLERANCE,
+                        f"max relative error {err} >= {TOLERANCE}")
+
 
 if __name__ == "__main__":
     unittest.main()
