@@ -46,8 +46,19 @@ def quantize_x_q8_1(x):
     """Quantize a list/array of f32 activations to Q8_1 blocks (40 B each).
 
     len(x) must be a multiple of 32.  Returns bytes.  Mirrors
-    k_quant_q8_1.asm: d = amax * (1/127) [f32 multiply, as the kernel does],
-    q = clamp(rndne(x * (127/amax)), -127, 127), s = d * sum(q).
+    WAVE32_QUANT_Q8_1 (q8_1_inline_r11.inc): d = amax * (1/127) [f32
+    multiply, as the kernel does], q = clamp(rndne(x * (127/amax)), -127,
+    127), s = d * sum(q).
+
+    Authority for the arithmetic (coordinator directive, F4/M3):
+    llama.cpp quantize_row_q8_1_ref (ggml/src/ggml-quants.c:299, pinned
+    eval-qwen-llama container) computes d = amax/127, id = d ? 1/d : 0,
+    qs = roundf(v*id), s = sum(qs)*d - the same semantics.  Deliberate
+    plasm deviations: 40-byte blocks with f32 d/s instead of ggml's
+    36-byte f16 d/s (plasm-internal layout, consumed by k_gemv_q8's
+    40-byte stride), and an explicit +-127 clamp (ggml relies on
+    |v| <= amax).  The GEMV dot consumes d*qs only (dequant_x_q8_1
+    ignores s), so the s representation cannot change GEMV results.
     """
     if len(x) % 32 != 0:
         raise ValueError("len(x) must be a multiple of 32")

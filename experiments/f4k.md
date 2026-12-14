@@ -481,3 +481,15 @@ the only safe path.
   draft of the test inverted the helper contract (assertRaises around a
   helper that already raises on unexpected success) - fixed to call the
   helper directly and assert on its stderr.
+- **E76 (Q8_1 epilogue vs ggml, coordinator directive 2):** pinned
+  eval-qwen-llama container (podman on strix-2, --entrypoint sh)
+  quantize_row_q8_1_ref (ggml/src/ggml-quants.c:299): d = amax/127,
+  id = d?1/d:0, qs = roundf(v*id), s = sum(qs)*d, block = 36 B with f16
+  d/s (ggml-common.h:258-269, QK8_1=32, s comment "d * sum(qs[i])").
+  WAVE32_QUANT_Q8_1 matches on semantics (d = amax*(1/127) f32,
+  inv_d = 127/amax gated on amax>0, q = clamp(rndne(v*inv_d), +-127),
+  s = d*sum(q)). Deviations are deliberate plasm conventions: 40-byte
+  blocks with f32 d/s (k_gemv_q8 consumes the 40-byte stride,
+  R_IMM(40) at k_gemv_q8.asm:81) and an explicit clamp. The GEMV dot
+  consumes d*qs only (dequant_x_q8_1 ignores s), so no representation
+  difference changes GEMV results within plasm. Cited in ref.py.
