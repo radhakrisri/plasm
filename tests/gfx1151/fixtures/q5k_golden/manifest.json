@@ -1,0 +1,49 @@
+{
+  "tensor": "blk.32.ffn_gate_exps.weight",
+  "type": "Q5_K",
+  "dims": [
+    2048,
+    512,
+    256
+  ],
+  "shard": "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+  "ggml_commit": "1579b02545274244eb159d204218d8dfab37baf0",
+  "rows": [
+    {
+      "file": "row_0_n0_e0.q5k.bin",
+      "ref_file": "row_0_n0_e0.ref.f32.bin",
+      "n": 0,
+      "e": 0,
+      "bytes": 1408,
+      "sha256": "672d75ff0c6be3a8042f7f546660aae4953c9c4d05f812dec4cafbeea53853be",
+      "ref_sha256": "48fa8db9e13d83ef01fab13f5ecf4a980fa81978adb742b22fac38ad15c0ee2b"
+    },
+    {
+      "file": "row_1_n1_e0.q5k.bin",
+      "ref_file": "row_1_n1_e0.ref.f32.bin",
+      "n": 1,
+      "e": 0,
+      "bytes": 1408,
+      "sha256": "feed157c9048d04787563b97e4ff22ba1762bd00a590e2f75cf06309766995a6",
+      "ref_sha256": "da0ec3ba4d3d7471ff5c24cdda54928b050df63e12cb742349e6aa1ea6634422"
+    },
+    {
+      "file": "row_2_n256_e128.q5k.bin",
+      "ref_file": "row_2_n256_e128.ref.f32.bin",
+      "n": 256,
+      "e": 128,
+      "bytes": 1408,
+      "sha256": "8002e014ec3bd7c867d5f25f895bf9151878336b55ad379c939d137aa1d9b5f3",
+      "ref_sha256": "e925e225fc8e9f151133be0af26476d92ba65368659f537712f489347d385704"
+    },
+    {
+      "file": "row_3_n511_e255.q5k.bin",
+      "ref_file": "row_3_n511_e255.ref.f32.bin",
+      "n": 511,
+      "e": 255,
+      "bytes": 1408,
+      "sha256": "266f539b87f4a4a1cbd77fa8f7f642004a2a6ad4ddc510a163fd309ab542bea4",
+      "ref_sha256": "f09bdd1867a43b513d12265dd761a661f320711e3454508ea47616a096342827"
+    }
+  ]
+}

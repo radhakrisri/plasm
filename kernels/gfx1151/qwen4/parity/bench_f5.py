@@ -21,6 +21,11 @@ Cases (geometry taken from build_graph(), 2026-06 dispatch census):
                   lds=1024): the graph's HC_NORM geometry.
   qk_norm_rope    k_qk_norm_rope (grid_x=4608, block_x=256, lds=1024):
                   the graph's QK_NORM_ROPE geometry (18 WGs, parity case).
+  q4k_expert /    expert GEMV (F3) at the REAL ffn_gate/up_exps geometry:
+  q5k_expert      M=512 rows, K=2048, one expert (576/704 KiB of weights).
+  q4k_experts8 /  8 experts' rows packed as M=4096 so one dispatch streams
+  q5k_experts8    8 experts (4.5/5.5 MiB) instead of re-reading a cached
+                  expert; the honest DRAM-bandwidth view.
 
 The pure arithmetic (report_row/format_row/pack helpers) is unit-tested in
 tests/gfx1151/test_bench_f5.py; everything below main() touches /dev/kfd
@@ -74,6 +79,16 @@ def xq8_1_bytes(k):
 def q8_0_bytes(m, k):
     """Q8_0 weights: 34 B per block of 32 weights (1 B scale per 32)."""
     return m * (k // 32 * 34)
+
+
+def q4_k_bytes(m, k):
+    """Q4_K weights: 144 B per super-block of 256 weights."""
+    return m * (k // 256 * 144)
+
+
+def q5_k_bytes(m, k):
+    """Q5_K weights: 176 B per super-block of 256 weights."""
+    return m * (k // 256 * 176)
 
 
 # --------------------------------------------------------------------------
@@ -164,9 +179,54 @@ def bench_qk_norm_rope(ndisp=50):
                   kernarg, 18 * 256, 256, 1024, bench_bytes, ndisp)
 
 
+def _bench_block_k(name, kernel_bin, m, k, bench_bytes_extra, ndisp):
+    """Shared driver for the Q4_K / Q5_K expert GEMV rows.
+
+    Geometry is the real one expert tensor gives: rows = N (512 experts),
+    K = 2048 (ffn down width), one W row per (n, e) pair.  For the 8-expert
+    rows the 8 experts' rows are packed as M = 8*N so a single dispatch
+    streams 8 experts of weights (5.5 MiB for Q5_K) instead of re-reading
+    one cached expert 8 times.
+    """
+    y = bytearray(m * 4)
+    w = os.urandom(bench_bytes_extra)
+    x = os.urandom(xq8_1_bytes(k))
+    kernarg = [container.seg_ref(0), container.seg_ref(1),
+               container.seg_ref(2), m | (k << 32)]
+    return _bench(name, _blob(kernel_bin), [bytes(y), w, x], kernarg,
+                  (m + 1) // 2 * 32, 32, 0, bench_bytes_extra + xq8_1_bytes(k),
+                  ndisp)
+
+
+def bench_q4k_expert(ndisp=50):
+    m, k = 512, 2048
+    return _bench_block_k("q4k_expert", "k_gemv_q4_k.bin", m, k,
+                          q4_k_bytes(m, k), ndisp)
+
+
+def bench_q5k_expert(ndisp=50):
+    m, k = 512, 2048
+    return _bench_block_k("q5k_expert", "k_gemv_q5_k.bin", m, k,
+                          q5_k_bytes(m, k), ndisp)
+
+
+def bench_q4k_experts8(ndisp=20):
+    m, k = 8 * 512, 2048
+    return _bench_block_k("q4k_experts8", "k_gemv_q4_k.bin", m, k,
+                          q4_k_bytes(m, k), ndisp)
+
+
+def bench_q5k_experts8(ndisp=20):
+    m, k = 8 * 512, 2048
+    return _bench_block_k("q5k_experts8", "k_gemv_q5_k.bin", m, k,
+                          q5_k_bytes(m, k), ndisp)
+
+
 def main(argv=None):
     rows = [bench_empty(), bench_gemv_q8_small(), bench_gemv_q8_big(),
-            bench_rmsnorm(), bench_qk_norm_rope()]
+            bench_rmsnorm(), bench_qk_norm_rope(),
+            bench_q4k_expert(), bench_q5k_expert(),
+            bench_q4k_experts8(), bench_q5k_experts8()]
     for row in rows:
         print(format_row(row))
     print(json.dumps(rows, indent=1))
