@@ -541,3 +541,14 @@ the only safe path.
   identical; offline check `python3 -m unittest tests.gfx1151.test_gdn_ref`
   → **Ran 3 tests, OK** (workstation).  RED run on strix-2 (kernel bin
   absent → loud AssertionError) appended below after execution.
+- **E80b (RED verified, strix-2):** rsync to `~/work/ctx_bd854c60200f`,
+  `make -C kernels/gfx1151/qwen4 all` (k_run built), then
+  `python3 -m unittest tests.gfx1151_hw.test_delta128_b4_fast_parity -v`:
+  ```
+  AssertionError: k_delta128_b4_fast.bin not built
+    (/home/rks/work/ctx_bd854c60200f/kernels/gfx1151/qwen4/build/
+    k_delta128_b4_fast.bin); run make -C kernels/gfx1151/qwen4 kernels
+  Ran 0 tests in 0.000s
+  FAILED (errors=1)
+  ```
+  Loud red (not a skip).  Commits fa99d90 + fba6324.  M1 DONE.
