@@ -40,19 +40,28 @@
 ;   special        gfx11/gfx12
 ;   vcc_lo         0x6A
 ;   vcc_hi         0x6B
-;   ttmpN          0x6C+N   (ttmp0..ttmp15; ttmp9=0x75 is workgroup_id_x)
+;   ttmpN          0x6C+N   (ttmp0..ttmp15; NOT system regs on gfx1151 -
+;                            see the workgroup_id_x note below)
 ;   null           0x7C
 ;   m0             0x7D
 ;   exec_lo        0x7E
 ;   exec_hi        0x7F
 ;
 ; Note: the "off" global-memory form below encodes saddr = 0x7C (S_NULL).
+;
+; --- workgroup_id_x on gfx1151 is s2, NOT ttmp9 -----------------------------
+; The gfx12 table above is WRONG for gfx11: ttmp9 (0x75) is a plain scratch
+; register here.  The compute processor places workgroup_id_x in USER SGPR
+; s2 at wave launch (measured on strix-2, clang -mcpu=gfx1151: every real
+; kernel opens `s_mov_b32 s3, s2` before zeroing s2; descriptor shows
+; .amdhsa_system_sgpr_workgroup_id_x 1, USER_SGPR 2, TGID_X_EN 1).
+; Reading ttmp9 for the group id made every workgroup compute group 0.
 ; ============================================================================
 
 %define S_VCC_LO        0x6A
 %define S_VCC_HI        0x6B
 %define S_TTMP0         0x6C            ; ttmpN = 0x6C + N  (N = 0..15)
-%define S_TTMP9         0x75            ; workgroup_id_x (as on gfx12)
+%define S_TTMP9         0x75            ; scratch on gfx1151 (NOT workgroup_id_x - that is s2)
 %define S_NULL          0x7C
 %define S_M0            0x7D
 %define S_EXEC_LO       0x7E
@@ -135,11 +144,17 @@
 
 ; internal: shared load/store cores (off form: resource field = S_NULL)
 %macro _R11_GLOAD 4            ; vdst, vaddr (pair base), off, opbase
+%if ((%3) < -4096) | ((%3) > 4095)
+%error "R11 MUBUF offset %3 out of signed 13-bit range (-4096..4095); split the access or use a second SGPR pointer"
+%endif
     dd (0xDC000000 | ((%4) << 16) | ((%3) & 0x1FFF))
     dd ((((%1) & 0xFF) << 24) | (S_NULL << 16) | ((%2) & 0xFF))
 %endmacro
 
 %macro _R11_GSTORE 4           ; vaddr (pair base), vdata, off, opbase
+%if ((%3) < -4096) | ((%3) > 4095)
+%error "R11 MUBUF offset %3 out of signed 13-bit range (-4096..4095); split the access or use a second SGPR pointer"
+%endif
     dd (0xDC000000 | ((%4) << 16) | ((%3) & 0x1FFF))
     dd ((S_NULL << 16) | (((%2) & 0xFF) << 8) | ((%1) & 0xFF))
 %endmacro
@@ -213,11 +228,17 @@
 
 ; internal: shared load/store cores (saddr form)
 %macro _R11_GLOAD_SADDR 5       ; vdst, voffset, saddr, off, opbase
+%if ((%4) < -4096) | ((%4) > 4095)
+%error "R11 MUBUF offset %4 out of signed 13-bit range (-4096..4095); split the access or use a second SGPR pointer"
+%endif
     dd (0xDC000000 | ((%5) << 16) | ((%4) & 0x1FFF))
     dd ((((%1) & 0xFF) << 24) | (((%3) & 0xFF) << 16) | ((%2) & 0xFF))
 %endmacro
 
 %macro _R11_GSTORE_SADDR 5      ; voffset, vdata, saddr, off, opbase
+%if ((%4) < -4096) | ((%4) > 4095)
+%error "R11 MUBUF offset %4 out of signed 13-bit range (-4096..4095); split the access or use a second SGPR pointer"
+%endif
     dd (0xDC000000 | ((%5) << 16) | ((%4) & 0x1FFF))
     dd (((%3) & 0xFF) << 16) | (((%2) & 0xFF) << 8) | ((%1) & 0xFF)
 %endmacro
@@ -227,8 +248,13 @@
     _R11_GLOAD_SADDR %1, %2, %3, 0, 0x4A
 %endmacro
 
-%macro R11_GLOBAL_LOAD_SADDR_B32 3
-    _R11_GLOAD_SADDR %1, %2, %3, 0, 0x52
+; global_load_b32 vdst, voffset, s[saddr:saddr+1] [, offset:off]
+; The optional 4th argument is the 13-bit signed byte offset (default 0), so a
+; single base pointer can address fixed sub-rows - e.g. the QK-norm+RoPE gate
+; half at +1024 within a 512-float row.  3-arg call sites are unchanged
+; (off defaults to 0); the 4-arg form is golden-tested against llvm-mc.
+%macro R11_GLOBAL_LOAD_SADDR_B32 3-4 0
+    _R11_GLOAD_SADDR %1, %2, %3, %4, 0x52
 %endmacro
 
 %macro R11_GLOBAL_LOAD_SADDR_B64 3   ; vdst = pair base (v[5:6] -> 5)
@@ -239,9 +265,11 @@
     _R11_GLOAD_SADDR %1, %2, %3, 0, 0x5E
 %endmacro
 
-; --- store: (voffset, vdata, saddr) - offset FIRST, data second -------------
-%macro R11_GLOBAL_STORE_SADDR_B32 3
-    _R11_GSTORE_SADDR %1, %2, %3, 0, 0x6A
+; --- store: (voffset, vdata, saddr [, off]) - offset FIRST, data second -----
+; Optional 4th argument = 13-bit signed byte offset (default 0), mirroring the
+; load above (e.g. the rotated y1 half stored at +128).
+%macro R11_GLOBAL_STORE_SADDR_B32 3-4 0
+    _R11_GSTORE_SADDR %1, %2, %3, %4, 0x6A
 %endmacro
 
 ; ============================================================================
@@ -339,6 +367,21 @@
 
 %define R_IMM(n)        (128 + (n))     ; inline int constant 0..64
 %define R_NEG(n)        (192 + (n))     ; inline neg int constant -1..-16
+; Inline float constants (copy-promoted from gfx12 rdna4_gfx12.inc).  Every
+; value was verified BYTE-IDENTICAL on gfx1151 with llvm-mc -show-encoding
+; (E54): all of `v_mul_f32 v9, <c>, v9` for c in 240..248 encode the inline
+; constant directly, so the whole family is safe to promote.  NOTE the value
+; of R_INV2PI: 1/(2*pi) = 0.15915494f = 0x3E22F983 (NOT 0x3F22F983, which is
+; 2/pi) - measured with python3 struct before promoting.
+%define R_F05           240             ; 0.5f
+%define R_FN05          241             ; -0.5f
+%define R_F1            242             ; 1.0f
+%define R_FN1           243             ; -1.0f
+%define R_F2            244             ; 2.0f
+%define R_FN2           245             ; -2.0f
+%define R_F4            246             ; 4.0f
+%define R_FN4           247             ; -4.0f
+%define R_INV2PI        248             ; 1.0 / (2*pi) = 0.15915494f = 0x3E22F983
 %define R_VSRC(v)       (256 + (v))     ; VGPR as 9-bit VOP src operand
 
 %macro R4_DS_BPERMUTE_B32 3         ; vdst, vaddr (lane*4), vdata
@@ -761,16 +804,24 @@
 ; CLASSIC v_min_f32/v_max_f32, which have DIFFERENT NaN semantics (classic
 ; propagates NaN, the NUM variants ignore it).  Kernels written against the
 ; gfx12 NUM variants must clamp explicitly on gfx11 (isa-delta 4.8).
-;   dw0 = (op << 25) | 0x100 | (dst << 17) | (src1 << 9) | src0
-;   op = 0x0F (min) / 0x10 (max); the 0x100 constant bit distinguishes these
-;   from the gfx12 NUM encodings (which use a 9-bit src0 field).
-%macro R11_V_MIN_F32_E32 3          ; vdst, src0, vsrc1 (op=0x0F)
-    dd ((0x0F << 25) | 0x100 | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0xFF))
+;   dw0 = (op << 25) | (dst << 17) | (src1 << 9) | src0 (9-bit)
+;   op = 0x0F (min) / 0x10 (max).  src0 bit [8] is the VGPR/SGPR selector
+;   (llvm-mc gfx1151 golden: VGPR src0 -> 0x100|reg, e.g.
+;   v_max_f32_e32 v1, v10, v3 -> src0 = 0x10A; SGPR src0 -> reg, e.g.
+;   v_min_f32_e32 v12, s22, v12 -> src0 = 0x016), so pass it through with
+;   & 0x1FF: R_VSRC(v) = 0x100|v for VGPR sources, bare n for SGPR sources.
+;   Do NOT OR a constant 0x100 into src0: that forces SGPR sources to be
+;   read as (uninitialized) VGPRs - it silently corrupted the Q8_1 clamp
+;   (d = amax/127 stayed right via R_VSRC, but s = d*sum(q) and the i8
+;   codes became CWSR garbage because min/max read v22/v23 instead of
+;   s22/s23 holding +/-127.0f).
+%macro R11_V_MIN_F32_E32 3          ; vdst, src0 (9-bit: bare=SGPR, R_VSRC=VGPR), vsrc1 (op=0x0F)
+    dd ((0x0F << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
 %endmacro
 
 
-%macro R11_V_MAX_F32_E32 3          ; vdst, src0, vsrc1 (op=0x10)
-    dd ((0x10 << 25) | 0x100 | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0xFF))
+%macro R11_V_MAX_F32_E32 3          ; vdst, src0 (9-bit: bare=SGPR, R_VSRC=VGPR), vsrc1 (op=0x10)
+    dd ((0x10 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
 %endmacro
 
 
@@ -793,3 +844,37 @@
     dd (0x1A020100 | (((%4) & 0x1FF) << 18) | (((%3) & 0xFF) << 9) | ((%2) & 0xFF))
 %endmacro
 
+
+
+; --- F4/M2: DPP + VOPD encoders for the GDN/GQA fast-kernel ports --------
+; Byte-identical to the gfx12 macros (k_delta128_b4_fast.asm local encoders,
+; isa-delta 4.1: VOPD 8-byte VOPPD32 encoding and v_mov_b32_dpp are the same
+; on gfx1151).  Golden-pinned against llvm-mc --mcpu=gfx1151 in
+; tests/gfx1151/test_rdna35_encodings.py.
+;
+; v_mov_b32_dpp: src0 is 8-bit (VGPR implied, no R_VSRC needed); dpp_ctrl16
+; is the raw control word (row_shr:1 -> 0x0111, quad_perm:[1,0,3,2] ->
+; 0x00B1, quad_perm:[2,3,0,1] -> 0x004E, row_xmask:4 -> 0x0164,
+; row_xmask:8 -> 0x0168).
+%macro R11_V_MOV_B32_DPP 3           ; vdst, vsrc0 (8-bit), dpp_ctrl16
+    dd (0x7E0002FA | (((%1) & 0xFF) << 17))
+    dd (0xFF000000 | (((%3) & 0xFFFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+; VOPD dual-issue (vdstX & vdstY must have opposite parity!).  srcX0/srcY0
+; are 9-bit with bit [8] as the VGPR/SGPR selector (pass R_VSRC(n) for
+; VGPR sources, same convention as the other VOP3-family macros here);
+; srcX1/srcY1 are plain 8-bit register numbers (no selector bit).
+; llvm-mc gfx1151 golden: v_dual_mul_f32 v0, v2, v3 ::
+; v_dual_mul_f32 v1, v5, v6 -> [02 07 c6 c8] [05 0d 00 00], i.e. the macro
+; takes (0, R_VSRC(2), 3, 1, R_VSRC(5), 6).
+%macro R11_V_DUAL_FMAC_F32 6         ; vdstX, srcX0(9-bit), vsrcX1, vdstY, srcY0(9-bit), vsrcY1
+    dd (0xC8000000 | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+    dd ((((%1) & 0xFF) << 24) | ((((%4) >> 1) & 0x7F) << 17) | (((%6) & 0xFF) << 9) | ((%5) & 0x1FF))
+%endmacro
+
+
+%macro R11_V_DUAL_MUL_F32 6          ; vdstX, srcX0(9-bit), vsrcX1, vdstY, srcY0(9-bit), vsrcY1
+    dd (0xC8C60000 | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+    dd ((((%1) & 0xFF) << 24) | ((((%4) >> 1) & 0x7F) << 17) | (((%6) & 0xFF) << 9) | ((%5) & 0x1FF))
+%endmacro

@@ -33,6 +33,7 @@ The GPU accumulates in f32 with v_dot4_i32_i8 per 8-element group and a
 per-group f32 scale; this reference computes the same sum in f64, so parity
 tests compare within a small f32-rounding tolerance (stated per test).
 """
+import math
 import struct
 
 # ---------------------------------------------------------------------------
@@ -57,8 +58,19 @@ def quantize_x_q8_1(x):
     """Quantize a list/array of f32 activations to Q8_1 blocks (40 B each).
 
     len(x) must be a multiple of 32.  Returns bytes.  Mirrors
-    k_quant_q8_1.asm: d = amax * (1/127) [f32 multiply, as the kernel does],
-    q = clamp(rndne(x * (127/amax)), -127, 127), s = d * sum(q).
+    WAVE32_QUANT_Q8_1 (q8_1_inline_r11.inc): d = amax * (1/127) [f32
+    multiply, as the kernel does], q = clamp(rndne(x * (127/amax)), -127,
+    127), s = d * sum(q).
+
+    Authority for the arithmetic (coordinator directive, F4/M3):
+    llama.cpp quantize_row_q8_1_ref (ggml/src/ggml-quants.c:299, pinned
+    eval-qwen-llama container) computes d = amax/127, id = d ? 1/d : 0,
+    qs = roundf(v*id), s = sum(qs)*d - the same semantics.  Deliberate
+    plasm deviations: 40-byte blocks with f32 d/s instead of ggml's
+    36-byte f16 d/s (plasm-internal layout, consumed by k_gemv_q8's
+    40-byte stride), and an explicit +-127 clamp (ggml relies on
+    |v| <= amax).  The GEMV dot consumes d*qs only (dequant_x_q8_1
+    ignores s), so the s representation cannot change GEMV results.
     """
     if len(x) % 32 != 0:
         raise ValueError("len(x) must be a multiple of 32")
@@ -226,3 +238,223 @@ def max_rel_err(got, want):
         if e > worst:
             worst = e
     return worst
+
+
+# ---------------------------------------------------------------------------
+# Grouped RMSNorm (CPU mirror of the k_hc_norm / k_rmsnorm contract)
+# ---------------------------------------------------------------------------
+
+def ref_grouped_rmsnorm(x, w, dim, eps, n_groups):
+    """out[g*dim+i] = x[g*dim+i] * rsq(sum_j x[g*dim+j]^2 / dim + eps) * w[...]
+
+    Mirrors the gfx1201 k_hc_norm kernel contract ported to gfx1151
+    (k_rmsnorm): each workgroup (group g) normalizes the `dim` contiguous
+    elements of x at g*dim; the norm weight slice for group g starts at
+    (g & 3) * dim (4 weight sets, as in Qwen4 hyper-connection norms).
+    Accumulates in f64; x and w are lists of floats of length
+    n_groups*dim and (g_max&3)*dim+dim respectively.
+    """
+    import math
+    if len(x) < n_groups * dim:
+        raise ValueError("x too short")
+    out = []
+    for g in range(n_groups):
+        xs = x[g * dim:(g + 1) * dim]
+        mean_sq = sum(v * v for v in xs) / dim
+        scale = 1.0 / math.sqrt(mean_sq + eps)
+        wbase = (g & 3) * dim
+        ws = w[wbase:wbase + dim]
+        out.extend(xs[i] * scale * ws[i] for i in range(dim))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# QK RMSNorm + partial NeoX RoPE + gate split + KV-cache store
+# (CPU mirror of the k_qk_norm_rope contract)
+# ---------------------------------------------------------------------------
+
+def ref_rmsnorm_row(x, w, eps):
+    """out[i] = x[i] * rsq(sum_j x[j]^2 / n + eps) * w[i], f64 accumulation.
+
+    Single-row RMSNorm over `n = len(x)` contiguous elements with a full
+    (unsliced) weight vector `w` of the same length - the per-head norm done
+    by k_qk_norm_rope (as opposed to ref_grouped_rmsnorm's (g&3) weight
+    slicing for the hyper-connection norms).
+    """
+    import math
+    n = len(x)
+    if len(w) < n:
+        raise ValueError("w too short")
+    mean_sq = sum(v * v for v in x) / n
+    scale = 1.0 / math.sqrt(mean_sq + eps)
+    return [x[i] * scale * w[i] for i in range(n)]
+
+
+def ref_partial_rope(y, pos, log2_theta, head_dim, rope_half):
+    """NeoX partial RoPE on the first 2*rope_half dims of `y` (length head_dim).
+
+    Mirrors k_qk_norm_rope's angle formula exactly:
+        angle_i = pos * 2**((-i / rope_half) * log2_theta)   [radians]
+               = pos * theta**(-i / rope_half)
+    with pair (i, i + rope_half) for i in 0..rope_half-1:
+        out[i]           = y[i]*cos(angle)       - y[i+half]*sin(angle)
+        out[i + rope_half] = y[i]*sin(angle) + y[i+half]*cos(angle)
+    Dims >= 2*rope_half pass through untouched.  `log2_theta` is the SAME f32
+    value handed to the kernel in the kernarg (f32(math.log2(theta))), so the
+    reference and the kernel agree on the frequency by construction; only f32
+    vs f64 arithmetic and the v_exp/v_cos/v_sin approximations differ.
+    Accumulates in f64.
+    """
+    import math
+    if len(y) < head_dim:
+        raise ValueError("y too short")
+    out = list(y[:head_dim])
+    for i in range(rope_half):
+        angle = pos * (2.0 ** ((-i / rope_half) * log2_theta))
+        c = math.cos(angle)
+        s = math.sin(angle)
+        x0 = y[i]
+        x1 = y[i + rope_half]
+        out[i] = x0 * c - x1 * s
+        out[i + rope_half] = x0 * s + x1 * c
+    return out
+
+
+def ref_qk_norm_rope(qcur_full, k_in, v_in, q_norm, k_norm, pos,
+                     eps=1e-6, log2_theta=None, theta=1e7,
+                     n_q_heads=16, n_kv_heads=2, head_dim=256,
+                     rope_half=32):
+    """Full k_qk_norm_rope contract (B=1), CPU mirror, f64 accumulation.
+
+    Layout (matches the kernel header):
+      qcur_full: n_q_heads * 2 * head_dim floats.  Per head h the 512 floats
+        are [Q(0..255), gate(256..511)] - the kernel splits them back out.
+      k_in, v_in: n_kv_heads * head_dim floats each.
+      q_norm, k_norm: head_dim floats each (real attn_q/attn_k_norm weights).
+      pos: int token position = the KV-cache row written.
+
+    Per Q head h:
+      gate_out[h, :] = qcur_full[h, head_dim:]        (gate passes through)
+      Q_out[h, :]    = partial_rope(rmsnorm(qcur_full[h, :head_dim], q_norm))
+    Per KV head kvh:
+      v_cache[kvh, :] = v_in[kvh, :]                  (V copies to cache)
+      k_cache[kvh, :] = partial_rope(rmsnorm(k_in[kvh, :], k_norm))
+
+    Returns (q_out, gate_out, k_cache, v_cache); q_out/gate_out are
+    n_q_heads*head_dim floats, k_cache/v_cache are n_kv_heads*head_dim floats
+    (the single [pos] row).
+    """
+    if log2_theta is None:
+        import math
+        log2_theta = f32(math.log2(theta))
+    q_out, gate_out = [], []
+    for h in range(n_q_heads):
+        row = qcur_full[h * 2 * head_dim:(h + 1) * 2 * head_dim]
+        if len(row) < 2 * head_dim:
+            raise ValueError("qcur_full too short")
+        q, gate = row[:head_dim], row[head_dim:]
+        gate_out.extend(gate)
+        normed = ref_rmsnorm_row(q, q_norm, eps)
+        q_out.extend(ref_partial_rope(normed, pos, log2_theta,
+                                      head_dim, rope_half))
+    k_cache, v_cache = [], []
+    for kvh in range(n_kv_heads):
+        krow = k_in[kvh * head_dim:(kvh + 1) * head_dim]
+        vrow = v_in[kvh * head_dim:(kvh + 1) * head_dim]
+        if len(krow) < head_dim or len(vrow) < head_dim:
+            raise ValueError("k_in/v_in too short")
+        v_cache.extend(vrow)
+        normed = ref_rmsnorm_row(krow, k_norm, eps)
+        k_cache.extend(ref_partial_rope(normed, pos, log2_theta,
+                                        head_dim, rope_half))
+    return q_out, gate_out, k_cache, v_cache
+
+
+# ---------------------------------------------------------------------------
+# Gated DeltaNet 128x128 step (CPU mirror of gfx1201 k_delta128, f64)
+# ---------------------------------------------------------------------------
+
+def _sigmoid(x):
+    if x >= 0.0:
+        return 1.0 / (1.0 + math.exp(-x))
+    e = math.exp(x)
+    return e / (1.0 + e)
+
+
+def _softplus(x):
+    # numerically stable log(1 + exp(x))
+    if x > 30.0:
+        return x
+    return math.log1p(math.exp(x))
+
+
+def gdn_k_head_map(n_v_heads=32, n_k_heads=16):
+    """Gated DeltaNet value-head -> q/k-head mapping: k_head(hv) = hv % H_k.
+
+    Authority: llama.cpp ggml-cpu/ops.cpp ggml_compute_forward_gated_delta_net
+    (iq1 = iv1 % neq1; ik1 = iv1 % nek1), checked in the pinned
+    eval-qwen-llama container - NOT the stale `hv >> 1` in gfx1201
+    verify_unit.py and NOT the kernel comment.  When the reference and an
+    upstream kernel disagree, llama.cpp/ggml decides.
+    """
+    return [hv % n_k_heads for hv in range(n_v_heads)]
+
+
+def ref_gdn_step(q, k, v, z, beta, alpha, dt_bias, ssm_a, ssm_norm, S,
+                 eps=1e-6):
+    """One Gated DeltaNet step for ONE head; CPU mirror of k_delta128.
+
+    Mirrors the gfx1201 kernel contract (kernels/gfx1201/qwen4/kernels/
+    k_delta128.asm header) and the S=0 degenerate math of gfx1201
+    verify_unit.py exactly:
+
+      1. qn = q / sqrt(sum(q^2) + eps) / sqrt(128)      (1/sqrt(128) scale)
+         kn = k / sqrt(sum(k^2) + eps)
+      2. g = exp(ssm_a * softplus(alpha + dt_bias));  b = sigmoid(beta)
+      3. S[:, j] *= g;  kv_mem[j] = sum_i S[i, j] * kn[i]
+         delta[j] = (v[j] - kv_mem[j]) * b
+      4. S[i, j] += kn[i] * delta[j]
+         out[j] = sum_i S[i, j] * qn[i]
+      5. out[j] *= rsq(mean(out^2) + eps) * ssm_norm[j] * sigmoid(z[j])
+
+    Args (all plain Python floats/lists, f64 accumulation):
+      q, k, v, z : 128 floats each (this head's projections)
+      beta, alpha, dt_bias, ssm_a : floats (this head's scalars)
+      ssm_norm   : 128 floats
+      S          : flat 128*128 floats, row-major S[i*128 + j] (state in)
+
+    Returns (out, S_new): out is 128 floats, S_new the flat updated state.
+    """
+    n = 128
+    if len(q) < n or len(k) < n or len(v) < n or len(z) < n:
+        raise ValueError("q/k/v/z too short")
+    if len(ssm_norm) < n or len(S) < n * n:
+        raise ValueError("ssm_norm/S too short")
+    inv_sq = 1.0 / math.sqrt(float(n))
+    qn = [x / math.sqrt(sum(t * t for t in q) + eps) * inv_sq for x in q]
+    kn = [x / math.sqrt(sum(t * t for t in k) + eps) for x in k]
+    g = math.exp(ssm_a * _softplus(alpha + dt_bias))
+    b = _sigmoid(beta)
+    # decay + kv_mem + delta (column j of S)
+    S_new = [0.0] * (n * n)
+    delta = [0.0] * n
+    for j in range(n):
+        kv_mem = 0.0
+        for i in range(n):
+            S_new[i * n + j] = S[i * n + j] * g
+            kv_mem += S_new[i * n + j] * kn[i]
+        delta[j] = (v[j] - kv_mem) * b
+    # rank-1 update, then read out with qn
+    out = [0.0] * n
+    for i in range(n):
+        kd = kn[i]
+        for j in range(n):
+            S_new[i * n + j] += kd * delta[j]
+    for j in range(n):
+        acc = 0.0
+        for i in range(n):
+            acc += S_new[i * n + j] * qn[i]
+        out[j] = acc
+    inv_r = 1.0 / math.sqrt(sum(t * t for t in out) / n + eps)
+    return ([out[j] * inv_r * ssm_norm[j] * _sigmoid(z[j]) for j in range(n)],
+            S_new)
