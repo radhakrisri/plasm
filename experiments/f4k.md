@@ -376,3 +376,9 @@ the only safe path.
   `docs/gfx1151/isa-delta.md`. strix-2: gate `tests/gfx1151` → ran=52
   skipped=0 PASS; gate `tests/gfx1151_hw` under flock → ran=6 skipped=0 PASS.
   ci.yml change is owned by F3 (PR #37), cherry-pick pending.
+- **E63:** cherry-picked F3's CI commit `b738ea9` (gpu job now runs
+  `no_skip_gate.py --package tests/gfx1151_hw` under flock with
+  `PLASM_MODEL_DIR=/srv/plasm/models/qwen4-35b-a3b`); dropped its F3-owned
+  files (`experiments/f3.md`, `test_gemv_q8_parity.py` — they land via #37).
+  strix-2, exact CI recipe: `make -C kernels/gfx1151/qwen4 all kernels` +
+  gate → **ran=6 skipped=0 failures=0 errors=0 / PASS**.
