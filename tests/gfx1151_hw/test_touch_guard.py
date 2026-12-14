@@ -30,7 +30,8 @@ These tests make the guard class of bug unhideable:
                                          all, the poison in the thread region
                                          MUST fail verify.  Deterministic.
 
-Requirements to run (fail loudly otherwise - skips are CI failures here):
+Requirements to run (skips elsewhere are CI failures via the strix-1
+no-skip gate, same convention as the other tests in this package):
   * a Strix host with /dev/kfd,
   * kernels/gfx1151/qwen4/build/stub_runner and build/k_touch.bin built
     (`make -C kernels/gfx1151/qwen4 stub`).
@@ -92,12 +93,13 @@ class TestTouchGuard(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         if not Path("/dev/kfd").exists():
-            raise RuntimeError("no /dev/kfd: test_touch_guard needs a Strix host "
-                               "(skips are CI failures in tests/gfx1151_hw)")
+            raise unittest.SkipTest("no /dev/kfd: test_touch_guard needs a "
+                                    "Strix host (the no-skip gate enforces "
+                                    "a real run in CI)")
         for p in (STUB_RUNNER, K_TOUCH):
             if not p.exists():
-                raise RuntimeError(f"missing {p}: run "
-                                   "`make -C kernels/gfx1151/qwen4 stub` first")
+                raise unittest.SkipTest(
+                    f"missing {p}: run `make -C kernels/gfx1151/qwen4 stub`")
 
     def test_fixed_stub_verify_ok(self):
         """The shipped k_touch passes the non-vacuous verify.
