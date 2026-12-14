@@ -301,3 +301,47 @@ verify with the guard actually excluding WGs 1..N (non-vacuous).
 **Action items:** fix k_touch.asm itself (read s2 before clobbering) — filed
 as a recommendation in the F5 report; F4-host's E6 conclusion should be
 annotated.
+
+## E8 — M3: real kernels at the graph's real geometries — 85 GB/s on the big GEMV, µs-scale floors elsewhere
+
+**Hypothesis:** if dispatch overhead is not the ceiling, real kernels at the
+graph's real geometries should be memory-bandwidth bound (tens of GB/s),
+with only the small sites showing a µs-scale fixed cost.
+
+**Command (strix-1):** new `parity/bench_f5.py` (k_run bench containers,
+ndisp repeats, wall-clock ns/dispatch incl. one kfd_sync per window;
+pure math unit-tested in `tests/gfx1151/test_bench_f5.py`, red→green):
+
+    flock /srv/plasm/gpu.lock python3 -m kernels.gfx1151.qwen4.parity.bench_f5
+
+Geometries from `build_graph()`: GEMV_Q8 largest = grid 131072/block 32
+(4096 WGs, M=8192, K=HC_DIM=8192, Q8_0 weights 71.3 MB); GEMV_Q8 smallest
+grid 1024 (32 WGs, M=64); HC_NORM grid 1024/block 256/lds 1024 (4 WGs,
+dim=2048); QK_NORM_ROPE grid 4608/block 256/lds 1024 (18 WGs).
+
+**Output:**
+
+    empty_g131072    ndisp=50   ns_per_dispatch=3316      (4096 WGs, floor)
+    gemv_q8_small    ndisp=50   ns_per_dispatch=20590     27.55 GB/s
+    gemv_q8_big      ndisp=20   ns_per_dispatch=834942    85.41 GB/s
+    rmsnorm_g4       ndisp=50   ns_per_dispatch=8928      11.01 GB/s
+    qk_norm_rope     ndisp=50   ns_per_dispatch=4212      17.99 GB/s
+
+**Conclusion:**
+
+1. The harness floor for a 4096-WG empty dispatch is **3.3 µs (0.81 ns/WG)**
+   — matching the stub sweep's ~1 ns/WG. Launch is never the limit.
+2. The big GEMV_Q8 (the graph's dominant class: 192 sites, 343K WGs) runs
+   at **85.4 GB/s** — memory-bound, healthy for uncached GTT reads on
+   LPDDR5X. A token's decode time is set by weight bytes ÷ this bandwidth.
+3. Small-site fixed costs are µs-scale: rmsnorm 8.9 µs, qk_norm_rope
+   4.2 µs, small GEMV 20.6 µs (32 WGs — latency, not launch, bound). Even
+   summed over all 1157 sites at their measured floors this is « 1 ms,
+   consistent with k_touch_fixed's 1.5 ms/token.
+4. Two bench-driver bugs found and fixed en route (Q8_0 rows are 34 B/32
+   weights, not 32 B; rmsnorm w spans ((n_groups-1)&3)+1 groups) — both
+   were out-of-bounds reads caught by kfd_sync, not silent corruption.
+
+**Verdict input:** dispatch path ceiling ≈ 650 tok/s (1.5 ms/token, E7);
+real per-token cost = weight traffic at 27–85 GB/s. The F4-host "36 tok/s
+workgroup-launch ceiling" is refuted; it was k_touch's broken guard.
