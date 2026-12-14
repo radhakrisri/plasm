@@ -1,9 +1,18 @@
 #!/usr/bin/env python3
 """F3 parity test: gfx1151 k_gemv_q8 (Q8_0 weights x Q8_1 activations).
 
-TEST-FIRST: this test is written BEFORE the kernel exists.  It must fail
-(red) on a Strix host until kernels/gfx1151/qwen4/build/k_gemv_q8.bin is
-built and passes, then stay green forever after.
+HARDWARE TEST — lives in tests/gfx1151_hw/ (needs /dev/kfd and the model),
+NOT tests/gfx1151/ (toolchain/golden only, gated offline).  The CI gpu job
+runs it under the no-skip gate on the self-hosted gfx1151 runner:
+
+    make -C kernels/gfx1151/qwen4 all kernels
+    PLASM_MODEL_DIR=/srv/plasm/models/qwen4-35b-a3b \
+      flock /srv/plasm/gpu.lock python3 scripts/ci/no_skip_gate.py \
+        --package tests/gfx1151_hw
+
+(TEST_FIRST history: this test was written BEFORE the kernel existed.  It
+failed (red) until kernels/gfx1151/qwen4/build/k_gemv_q8.bin was built and
+passes, then stayed green forever after.)
 
 Inputs are REAL GGUF tensors from /srv/plasm/models/qwen4-35b-a3b
 (PLASM_MODEL_DIR overrides).  The CPU reference lives in

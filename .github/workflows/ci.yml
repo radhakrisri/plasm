@@ -153,6 +153,20 @@ jobs:
           echo "$out"
           echo "$out" | grep -q 'verify=OK'
 
+      # ---- F3: gfx1151 GEMV parity (issue #9) ----
+      - name: F3 gfx1151_hw no-skip gate (GEMV parity) under GPU lock
+        # Hardware tests (need /dev/kfd and/or the model) live in
+        # tests/gfx1151_hw/ and are gated HERE, on the GPU runner; the
+        # offline job's strict gate covers tests/gfx1151 (toolchain/golden
+        # only).  PLASM_MODEL_DIR must name the LEAF dir: the GGUFs sit in
+        # the qwen4-35b-a3b subdir of the read-only /srv/plasm/models mount
+        # (gguf_tensor.default_model_dir() returns the env var verbatim).
+        run: |
+          make -C kernels/gfx1151/qwen4 all kernels
+          PLASM_MODEL_DIR=/srv/plasm/models/qwen4-35b-a3b \
+            flock /srv/plasm/gpu.lock python3 scripts/ci/no_skip_gate.py \
+              --package tests/gfx1151_hw
+
   checkpoint:
     name: checkpoint (post-merge)
     if: >
