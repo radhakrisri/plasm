@@ -45,11 +45,10 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT))
 
-from kernels.gfx1151.qwen4.parity import container, ref
-from kernels.gfx1151.qwen4.parity.run_case import run_kernel, find_krun
+from kernels.gfx1151.qwen4.parity import container, gguf_tensor, ref, run_case
 
-MODEL_DIR = os.environ.get("PLASM_MODEL_DIR", "/srv/plasm/models")
-KRUN = find_krun()
+MODEL_DIR = gguf_tensor.default_model_dir()
+KRUN = str(REPO_ROOT / "kernels" / "gfx1151" / "qwen4" / "build" / "k_run")
 KERNEL_BIN = str(REPO_ROOT / "kernels/gfx1151/qwen4/build/k_delta128_b4_fast.bin")
 
 N_HEADS = 32
@@ -103,7 +102,7 @@ def _b4_case(qkv, z, ba, dt_bias, ssm_a, state_in, ssm_norm):
     kernarg = [container.seg_ref(i) for i in range(len(segs))]
     with open(KERNEL_BIN, "rb") as f:
         kernel_bin = f.read()
-    outs, _timing = run_kernel(
+    outs, _timing = run_case.run_kernel(
         kernel_bin, segs, kernarg,
         grid_x=GRID_X, block_x=BLOCK_X, lds_bytes=0)
     return outs
@@ -187,7 +186,6 @@ class TestDelta128B4FastParity(unittest.TestCase):
     @classmethod
     def _ssm_norm(cls):
         if getattr(cls, "ssm_norm", None) is None:
-            import kernels.gfx1151.qwen4.parity.gguf_tensor as gguf_tensor
             model = gguf_tensor.load_model(MODEL_DIR)
             t = model.find("blk.0.ssm_norm.weight")
             if t is None:
