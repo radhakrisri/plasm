@@ -382,3 +382,122 @@ the only safe path.
   files (`experiments/f3.md`, `test_gemv_q8_parity.py` — they land via #37).
   strix-2, exact CI recipe: `make -C kernels/gfx1151/qwen4 all kernels` +
   gate → **ran=6 skipped=0 failures=0 errors=0 / PASS**.
+
+## M1 (branch radhakrisri/f4-gdn, stacked on f4-kernels 852ccf8) — GDN reference + RED k_delta128 test
+
+- **E64:** merged origin/radhakrisri/f4-kernels (852ccf8, coordinator's F3
+  merge resolution, RSRC1 0xE0AF0000) into the new stacked branch
+  `radhakrisri/f4-gdn`. strix-2 gfx1151_hw gate after rebuild: rmsnorm +
+  qk_norm_rope parity still GREEN with the new RSRC1 — but
+  `Model.find` now returns a Tensor (F3 API), so the two `[1]` subscripts in
+  test_rmsnorm_parity errored; fixed (b6b7f9c on f4-kernels, cherry-picked
+  here). Gate: ran=8 skipped=0 PASS.
+- **E65:** `ref.ref_gdn_step` added to kernels/gfx1151/qwen4/parity/ref.py —
+  full 128x128 GDN step (decay g=exp(ssm_a*softplus(alpha+dt_bias)),
+  b=sigmoid(beta), kv_mem, rank-1 update, qn readout, RMSNorm*sigmoid(z)
+  epilogue), f64, mirroring the gfx1201 k_delta128 contract and the S=0
+  math of gfx1201 verify_unit.py section 5.
+- **E66 (red/green, local):** tests/gfx1151/test_gdn_ref.py — S=0 case vs
+  verbatim verify_unit.py transcription: first run RED on the hand-computed
+  test only (assumed kn[0]=1; actual 1/sqrt(1+eps), 1.5e-8 off) -> fixed the
+  closed form -> 2/2 OK.
+- **E67 (RED, strix-2):** tests/gfx1151_hw/test_delta128_parity.py (2 tests:
+  zero-state + random-state, all 32 heads, real blk.0.ssm_norm.weight) ->
+  `AssertionError: k_delta128.bin not built` — committed red per TDD.
+
+## M2 — toolchain gap: DPP + VOPD macros (branch radhakrisri/f4-gdn)
+
+- **E68 (probe, strix-2, llvm-mc 24.0.0git gfx1151):** inventory of the six
+  gfx12 macros with no gfx11.inc equivalent:
+  - `v_mov_b32_dpp` — SUPPORTED; `row_shr:1` -> `fa 02 .. 7e 10 11 01 ff`
+    (ctrl 0x0111), `quad_perm:[1,0,3,2]` -> ctrl 0x00B1,
+    `quad_perm:[2,3,0,1]` -> 0x004E, `row_xmask:4` -> 0x0164,
+    `row_xmask:8` -> 0x0168. Byte-identical to the gfx12 macro formula.
+  - `v_min/max_num_f32_e32` — ABSENT on gfx1151 (llvm-mc: "instruction not
+    supported"); port maps NUM -> classic `R11_V_MIN/MAX_F32_E32` (already
+    golden-pinned; isa-delta 4.8 NaN-semantics note applies).
+  - `v_dual_mul_f32` / `v_dual_fmac_f32` (VOPD) — SUPPORTED but llvm-mc
+    syntax is `v_dual_mul_f32 vX, s0, s1 :: v_dual_mul_f32 vY, s0, s1`
+    (mnemonic repeated after `::`); 6-scalar-operand form is rejected.
+    Encodings identical gfx1201 vs gfx1151 for the same operands.
+- **E69 (finding):** VOPD src0 bit[8] = VGPR/SGPR selector (same convention
+  as R11_V_MIN/MAX; srcX1/srcY1 are plain 8-bit). Macro bytes with
+  R_VSRC operands match llvm-mc exactly, e.g.
+  `(0, R_VSRC(2), 3, 1, R_VSRC(5), 6)` -> `02 07 c6 c8 05 0d 00 00`.
+- **E70 (PORTING HAZARD):** llvm-mc gfx1151 rejects
+  `v_dual_* v12, v7, v12 :: v_dual_* v13, v7, v13` — "src0 operands must
+  use different VGPR banks" — while gfx1201's llvm-mc ACCEPTS it. gfx1201
+  `k_delta128_b4_fast.asm` uses src0=v7 in both halves at 2 call sites;
+  the gfx1151 port must move srcY0 to a different bank (or HW behaviour
+  must be verified on-device; assembler rejects the same-bank form).
+- **E71 (GREEN, strix-2):** added `R11_V_MOV_B32_DPP`, `R11_V_DUAL_MUL_F32`,
+  `R11_V_DUAL_FMAC_F32` to toolchain/rdna35_gfx11.inc + 3 golden test
+  methods (5+3+3 cases, ctrl-0x0000 pinned as literal — llvm-mc has no
+  modifier name for row_shr:0) ->
+  `LLVM_MC=... python3 -m unittest tests.gfx1151.test_rdna35_encodings`
+  **Ran 24 tests OK**; no-skip gate tests/gfx1151: **ran=60 skipped=0 PASS**.
+
+## M3 — k_delta128 port (branch radhakrisri/f4-gdn)
+
+- **E72 (source inconsistency + arbiter):** gfx1201 k_delta128.asm header
+  documents `gdn_out float[4096]` but its epilogue fuses WAVE32_QUANT_Q8_1
+  (5120B Q8_1), and verify_unit.py compares raw f32 - mutually
+  inconsistent, so verify_unit demonstrably does not gate this kernel.
+  Second conflict: verify_unit uses `hk = hv >> 1`, kernel uses `hk = hv & 15`.
+  Coordinator checked llama.cpp (pinned eval-qwen-llama container,
+  ggml-cpu/ops.cpp ggml_compute_forward_gated_delta_net: `iq1 = iv1 % neq1`):
+  **hv % H_k wins**. Port keeps the shipped Q8_1 epilogue; parity test
+  dequantizes; ref.gdn_k_head_map(32, 16) + a pinning unit test now encode
+  the mapping. Rule going forward: llama.cpp/ggml arbitrates ref-vs-kernel.
+- **E73 (port, GREEN build):** kernels/gfx1151/qwen4/kernels/k_delta128.asm
+  - s_wait_kmcnt/dscnt -> R11_S_WAITCNT_LGKM, loadcnt -> _VM, combined ->
+    _VMLGKM; R4_S_BARRIER -> R11_S_BARRIER; R4_GLOBAL_*_B32 ->
+    R11_GLOBAL_*_SADDR_B32; dropped `s_mov s2, s_ttmp9` (gfx1151 CP puts
+    workgroup id in s2, k_rmsnorm convention).
+  - **13-bit MUBUF offset limit:** the gfx12 `+8192` K load does not fit
+    the gfx11 MUBUF 13-bit signed offset (_R11_GLOAD_SADDR masks &0x1FFF,
+    silently truncating 8192 -> 0); fixed with a second SGPR pointer
+    s[22:23] = q_ptr + 8192 (s22/s23 dead after the q load). All other
+    offsets (512/1024/1536) fit.
+  - nasm -Wall -Werror clean; build/k_delta128.bin 1896 B.
+- **E74 (parity GREEN):** first hw failures were TEST bugs, not kernel
+  bugs: (1) `bytearray(state)` on f64 list -> `container.f32_array`;
+  (2) k_ptr rebuild initially added 8192 to qkv instead of q_ptr (dropped
+  hk*512) - real kernel bug, fixed; (3) test dequantized the host-side
+  zeroed buffer instead of returned `outs[0]`. After fixes: state parity
+  max abs err **4.4e-8**, out Q8_1-normalized err **0.33** (= 0.5 LSB of
+  the block scale, exactly the quantization floor) on ALL 32 heads.
+  `no_skip_gate.py --package tests/gfx1151_hw`: ran=10 skipped=0 PASS.
+- **E75 (MUBUF offset guard, coordinator directive 1):** llvm-mc gfx1151
+  confirms the MUBUF offset field is 13-bit signed (offset:4095/-4096
+  encode; 4096/-4097 -> "expected a 13-bit signed offset"). The four R11
+  primitives (_R11_GLOAD/_R11_GSTORE/_R11_GLOAD_SADDR/_R11_GSTORE_SADDR)
+  now %error at assemble time outside -4096..4095 instead of silently
+  masking &0x1FFF (the E73 truncation). New TestR11MUBUFOffsetGuard:
+  boundary offsets assemble, 4096/8192/-4097 fail with the guard message
+  on load-SADDR, store-SADDR, and classic-load forms. 26 tests OK;
+  no-skip gate ran=63 PASS; all 5 kernels still build (the "5 errors"
+  scare was `-Werror` in the echoed nasm command line). Note: the first
+  draft of the test inverted the helper contract (assertRaises around a
+  helper that already raises on unexpected success) - fixed to call the
+  helper directly and assert on its stderr.
+- **E76 (Q8_1 epilogue vs ggml, coordinator directive 2):** pinned
+  eval-qwen-llama container (podman on strix-2, --entrypoint sh)
+  quantize_row_q8_1_ref (ggml/src/ggml-quants.c:299): d = amax/127,
+  id = d?1/d:0, qs = roundf(v*id), s = sum(qs)*d, block = 36 B with f16
+  d/s (ggml-common.h:258-269, QK8_1=32, s comment "d * sum(qs[i])").
+  WAVE32_QUANT_Q8_1 matches on semantics (d = amax*(1/127) f32,
+  inv_d = 127/amax gated on amax>0, q = clamp(rndne(v*inv_d), +-127),
+  s = d*sum(q)). Deviations are deliberate plasm conventions: 40-byte
+  blocks with f32 d/s (k_gemv_q8 consumes the 40-byte stride,
+  R_IMM(40) at k_gemv_q8.asm:81) and an explicit clamp. The GEMV dot
+  consumes d*qs only (dequant_x_q8_1 ignores s), so no representation
+  difference changes GEMV results within plasm. Cited in ref.py.
+- **E77 (PR #49 CI):** merge of origin/gfx1151-integration into f4-gdn
+  resolved cleanly (ref.py/f4k.md: keep-ours; inc/test auto-merged as
+  union incl. F3 RSRC1 0xE0AF0000). First gpu-job run failed
+  ran=10 failures=1 in ~1.2 s with the failing name swallowed by
+  no_skip_gate.py; identical tree re-verified twice on strix-2 (working
+  dir + fresh checkout, 10/10 OK) and a --failed CI rerun was fully
+  green -> transient (GPU contention window), not a code defect.
+  PR #49 green: offline + gpu + ci-ok pass.

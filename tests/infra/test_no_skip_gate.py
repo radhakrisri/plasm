@@ -112,6 +112,25 @@ class GateEndToEndTests(unittest.TestCase):
         proc = self.run_gate(pkg)
         self.assertNotEqual(proc.returncode, 0)
 
+    def test_names_failing_and_erroring_tests_with_reason(self):
+        # A failure must be diagnosable from the CI log alone (a #49 gpu-job
+        # failure printed only counts, so the culprit could not be named).
+        pkg = self.make_pkg(("test_bad.py",
+                             "import unittest\n"
+                             "class T(unittest.TestCase):\n"
+                             "    def test_fail(self):\n"
+                             "        self.fail('nope-marker')\n"
+                             "    def test_err(self):\n"
+                             "        raise RuntimeError('boom-marker')\n"))
+        proc = self.run_gate(pkg)
+        out = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("failing tests:", out)
+        self.assertIn("test_fail", out)
+        self.assertIn("test_err", out)
+        self.assertIn("nope-marker", out)
+        self.assertIn("boom-marker", out)
+
 
 if __name__ == "__main__":
     unittest.main()

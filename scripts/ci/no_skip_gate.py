@@ -37,6 +37,21 @@ def parse_summary(text):
     return out
 
 
+FAIL_BLOCK_RE = re.compile(
+    r"^={50,}\n(FAIL|ERROR): (\S+) \(([^)]*)\)\n-{50,}\n(.*?)(?=^={50,}\n|^-{50,}\nRan |\Z)",
+    re.M | re.S)
+
+
+def failing_tests(text, max_lines=12):
+    """[(kind, 'test (module.Class)', last lines of its traceback)] from
+    unittest's FAIL/ERROR sections, so a CI log names the culprit."""
+    out = []
+    for kind, name, where, body in FAIL_BLOCK_RE.findall(text):
+        lines = [l for l in body.rstrip().splitlines() if l.strip()]
+        out.append((kind, "%s (%s)" % (name, where), lines[-max_lines:]))
+    return out
+
+
 def skipped_test_names(text):
     """Names of skipped tests, from unittest -v output (best effort)."""
     return [m.group(1).strip() + " (" + m.group(2) + ")"
@@ -80,8 +95,13 @@ def main(argv=None):
                         "condition)%s" % (summary["skipped"], args.package,
                                           listing))
     if summary["failures"] or summary["errors"]:
-        problems.append("unittest reported failures=%d errors=%d"
-                        % (summary["failures"], summary["errors"]))
+        listing = ""
+        for kind, name, tail in failing_tests(output):
+            listing += "\n    %s: %s\n      " % (kind, name) + "\n      ".join(tail)
+        if listing:
+            listing = "\n  failing tests:" + listing
+        problems.append("unittest reported failures=%d errors=%d%s"
+                        % (summary["failures"], summary["errors"], listing))
     elif proc.returncode != 0 and not problems:
         problems.append("unittest exited %d without a parsable summary"
                         % proc.returncode)
