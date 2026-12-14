@@ -231,3 +231,73 @@ reading were right.
 **Follow-up (E6):** `onescr` runner flag — all dispatches share one scratch
 region — discriminates "scratch page spread / TLB" from "store latency
 holds the wave/CU slot".
+
+## E6 — M2 cont.: `onescr` changes nothing — not page spread
+
+**Hypothesis:** if k_touch's super-linear cost comes from its 1157 WG-0
+stores hitting 1157 distinct 1 KiB uncached-GTT pages (TLB/page-walk), then
+pointing every dispatch's scratch_ptr at the SAME region (`onescr` flag)
+should collapse the cost.
+
+**Command (strix-1):**
+
+    ./build/stub_runner build/graph.bin build/k_touch.bin 64 onescr
+    ./build/stub_runner build/graph_s1024.bin build/k_touch.bin 32 onescr
+
+**Output:**
+
+    real geometry onescr: us_per_token_median=27488 verify=SKIP onescr
+    W=1024         onescr: us_per_token_median=32037 verify=SKIP onescr
+    (spread baseline W=1024: 33933)
+
+**Conclusion:** not page spread — shared scratch is within 6 % of per-
+dispatch scratch. The store cost tracks the NUMBER OF STORING WAVES, not
+the addresses. (Throughput check: k_touch stores 33.7M×4 B = 135 MB in
+27.8 ms ≈ 4.9 GB/s; at W=1024, 1.2 GB in 33.8 ms ≈ 36 GB/s — consistent
+with scattered 4-B stores, saturating with bigger blocks.)
+
+## E7 — M2 decisive: k_touch's WG-0 guard never worked — it stores from ALL 33.7M threads/token
+
+**Hypothesis:** k_touch reads `S_TTMP9` for workgroup_id_x *after* loading
+the scratch pointer into s[0:1]. But on gfx1151 workgroup_id_x arrives in
+**s2** (isa-delta.md §5.1, measured in F4; F3 measured `ttmp9 = 0` on
+strix-1, experiments/f3.md), and s2 is clobbered by that very load. So the
+guard `s3 == 0` compares 0 == 0 in every workgroup: **every** WG stores,
+and the scratch verify passes only vacuously (all writers write the same
+tag — idempotent, as k_touch.asm's own header admits). A fixed guard that
+reads s2 into s3 BEFORE the clobbering load should (a) still pass verify —
+now non-vacuously — and (b) run ~18x faster, because only 1157 WGs store.
+
+**Command (strix-1):** new `kernels/k_touch_fixed.asm` (s3 = s2 first, then
+loads; everything else identical), then:
+
+    python3 ../../../toolchain/rdna.py --arch gfx1151 --skip-desc 256 build/k_touch_fixed.bin
+    flock /srv/plasm/gpu.lock ./build/stub_runner build/graph.bin build/k_touch_fixed.bin 64
+    flock /srv/plasm/gpu.lock ./build/stub_runner build/graph_s1024.bin build/k_touch_fixed.bin 32
+
+**Output:**
+
+    RDNA VERIFY PASS: k_touch_fixed.bin (64 bytes, 0 invalid instructions)
+    real geometry: us_per_token_median=1527 us_per_dispatch=1 total_ms=98 verify=OK
+    W=1024:        us_per_token_median=2488 us_per_dispatch=2 total_ms=80 verify=OK
+
+**Conclusion — the F4-host number is explained and refuted as a ceiling:**
+
+| stub variant (real geometry, 1157 dispatches, 1.01M WGs) | µs/token |
+|---|---|
+| k_empty (s_endpgm) | 985 |
+| k_load (+2 kernarg loads) | 1149 |
+| **k_touch_fixed (working WG-0 guard, real stores+verify)** | **1527** |
+| k_touch (broken guard → 33.7M stores/token) | 27 785 |
+
+The dispatch graph with a kernel that does what it claims costs **1.5 ms/
+token, not 27.8 ms** — an upper bound of ~650 tok/s for the dispatch path
+alone, not ~36 tok/s. F4-host's E6 differenced two k_touch geometries and
+attributed the stub's own (buggy) store volume to workgroup launch. The
+"~27.5 ns/WG launch cost" is really ~4.9 GB/s of scattered 4-B uncached-GTT
+stores from a guard that never guarded. k_touch_fixed passes the same
+verify with the guard actually excluding WGs 1..N (non-vacuous).
+
+**Action items:** fix k_touch.asm itself (read s2 before clobbering) — filed
+as a recommendation in the F5 report; F4-host's E6 conclusion should be
+annotated.

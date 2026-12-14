@@ -8,7 +8,11 @@
  *                nocheck — skip the scratch verify pass (for kernels that
  *                          store nothing, e.g. k_empty);
  *                cached  — allocate the arena without KFD_MEM_UNCACHED
- *                          (cached GTT CPU mapping; GPU side unchanged).
+ *                          (cached GTT CPU mapping; GPU side unchanged);
+ *                onescr  — every dispatch's kernarg scratch_ptr points at
+ *                          the SAME 1 KiB region (F5a E6: discriminates
+ *                          scratch page-spread/TLB from store latency);
+ *                          implies nocheck (tags would overwrite).
  *   graph.bin    one decode step's dispatch sequence, written by
  *                `python3 -m kernels.gfx1151.qwen4.engine.graph --bin ...`
  *                Layout: u32 magic 'F4H1', u32 n_sites, then n_sites records
@@ -192,6 +196,7 @@ void run_main(int argc, char **argv)
     u32 n_sites, ndisp;
     u32 alloc_flags = KFD_ALLOC_GTT_EXEC;
     int nocheck = 0;
+    int onescr = 0;
     long gsz;
     long blob_sz;
     u64 d, i, D, arena_sz, ka_bytes, scr_bytes, scr_off;
@@ -257,6 +262,9 @@ void run_main(int argc, char **argv)
             else if (n == 6 && p[0]=='c' && p[1]=='a' && p[2]=='c' &&
                      p[3]=='h' && p[4]=='e' && p[5]=='d')
                 alloc_flags = KFD_ALLOC_GTT_EXEC_CACHED;
+            else if (n == 6 && p[0]=='o' && p[1]=='n' && p[2]=='e' &&
+                     p[3]=='s' && p[4]=='c' && p[5]=='r')
+                onescr = 1;
             else
                 fail(1);
             if (*comma == '\0')
@@ -301,11 +309,13 @@ void run_main(int argc, char **argv)
     }
 
     /* -- fill kernarg slots -- */
+    if (onescr)
+        nocheck = 1; /* all dispatches share one scratch region */
     ka_va = arena + KA_OFF;
     {
         u64 *ka = (u64 *)ka_va;
         for (d = 0; d < D; d++) {
-            ka[d * 2]             = scr_va + d * SCRATCH_PER; /* scratch_ptr */
+            ka[d * 2]             = scr_va + (onescr ? 0 : d * SCRATCH_PER);
             ((u32 *)ka)[d * 4 + 2] = 0x51000000u + (u32)d;    /* tag */
             ((u32 *)ka)[d * 4 + 3] = 0;                        /* pad */
         }
@@ -395,6 +405,7 @@ report:
     put_num(total_ns / 1000000);
     out(nocheck ? " verify=SKIP" : " verify=OK");
     out((alloc_flags == KFD_ALLOC_GTT_EXEC_CACHED) ? " arena=cached" : "");
+    out(onescr ? " onescr" : "");
     out("\n");
 
     kfd_fini();
