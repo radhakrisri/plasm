@@ -135,6 +135,24 @@ jobs:
             flock /srv/plasm/gpu.lock ./kernels/gfx1151/build/kfd_smoke "$mode"
           done
 
+      # ---- F4-host M4: one-decode-step dispatch graph (issue #10) ----
+      - name: F4-host M4 dispatch-graph stub run under GPU lock
+        # engine/graph.py derives the 1157-dispatch graph dispatch-for-
+        # dispatch from gfx1201 main.asm; stub_runner executes it on the real
+        # GPU against the k_touch stub kernel.  Every dispatch writes a unique
+        # tag to its scratch dword and the runner verifies all of them after
+        # the per-token kfd_sync, exiting non-zero on any mismatch or timeout.
+        run: |
+          set -euo pipefail
+          make -C kernels/gfx1151/qwen4 stub
+          PYTHONPATH=. python3 -m kernels.gfx1151.qwen4.engine.graph \
+            --bin kernels/gfx1151/qwen4/build/graph.bin
+          out=$(cd kernels/gfx1151/qwen4 && \
+            flock /srv/plasm/gpu.lock timeout 120 \
+            ./build/stub_runner build/graph.bin build/k_touch.bin 4)
+          echo "$out"
+          echo "$out" | grep -q 'verify=OK'
+
   checkpoint:
     name: checkpoint (post-merge)
     if: >
