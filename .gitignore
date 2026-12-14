@@ -6,6 +6,8 @@ build/
 **/build/
 *.o
 *.bin
+# ...except golden-test fixtures (real model bytes pinned for offline tests)
+!tests/gfx1151/fixtures/**/*.bin
 *.co
 *.elf
 *.efi
