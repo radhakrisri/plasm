@@ -353,3 +353,70 @@ workgroup-launch ceiling" is refuted; it was k_touch's broken guard.
 - tests/infra: 94 OK; tests/gfx1151 local: 81 OK (21 env skips locally, 0 on host)
 - PR https://github.com/radhakrisri/plasm/pull/50 → ci-ok PASS, gpu PASS,
   offline PASS (run 49298767703). Issue #11 commented with the PR link.
+
+## E10 — E8 fault audit: per-case page-fault attribution + gemv_q8_big output check
+
+**Hypothesis (coordinator):** strix-1's kernel log shows `k_run` GPU page
+faults at 13:28:31 (pid 202082, VA 0x1001787000) and 13:31:16 (pid 202276,
+VA 0x1001717000) — VAs just past the arena — during the E8 window. A kernel
+that reads out of bounds still returns a plausible timing, so E8's numbers
+alone cannot rule faults out.
+
+**Command** (strix-1, under the GPU lock; new driver
+`kernels/gfx1151/qwen4/parity/audit_f5a_e10.py` re-runs each bench_f5 case
+in isolation and counts `journalctl -k` fault lines inside each case's
+window, then checks gemv_q8_big's OUTPUT against parity.ref):
+
+```
+flock /srv/plasm/gpu.lock python3 -m kernels.gfx1151.qwen4.parity.audit_f5a_e10
+```
+
+**Result — timings fault-free:**
+
+```
+[empty_g131072] OK faults=0   ns_per_dispatch=3278
+[gemv_q8_small] OK faults=0   ns_per_dispatch=20011   28.35 GB/s
+[gemv_q8_big]   OK faults=0   ns_per_dispatch=882087  80.85 GB/s
+[rmsnorm_g4]    OK faults=0   ns_per_dispatch=8966    10.96 GB/s
+[qk_norm_rope]  OK faults=0   ns_per_dispatch=4576    16.56 GB/s
+TOTAL faults=0
+```
+
+All five cases re-measure within noise of E8 (80.9–85.4 GB/s on the big
+GEMV across runs). **No bench_f5 geometry faults.** The 13:28/13:31 k_run
+faults do not reproduce from any bench case; the E8 numbers stand and the
+verdict doc needs no change.
+
+**Finding — synthesized W exposes a real kernel/reference divergence:**
+the output check first ran with `os.urandom` weights (invalid: random 16-bit
+f16 scales are often NaN — caught, check discarded). With VALID synthesized
+Q8_0 weights (f16 scale 0.01 + random i8 per 32-block) the kernel returns
+**NaN for essentially every row while parity.ref returns finite values on
+the same buffers**:
+
+```
+M=64   K=2048: nan_rows=64/64      (parity-test geometry!)
+M=64   K=8192: nan_rows=64/64
+M=8192 K=2048: nan_rows=4666/8192
+M=8192 K=8192: nan_rows=7520/8192
+```
+
+Yet the parity suite (real GGUF Q8_0 tensor, same kernel, same
+`gemv_q8_case` path) passes at 1e-3 (E9 gate: 8/8 PASS). So k_gemv_q8 and
+parity.ref **disagree on data the real tensor never exercises** — the
+synthetic-vs-real W difference is the finding: either the kernel mis-handles
+some Q8_0 byte pattern (e.g. scale/qs edge values) or it reads beyond the
+row and real weights mask the over-read with plausible adjacent bytes.
+Follow-up (separate from F5a's measurement mission): bisect k_gemv_q8.asm
+addressing against ref.dequant_q8_0_block. Not a decode-throughput issue —
+timing is unaffected — but it means bench timings on synthetic weights are
+the only trustworthy E8 artifact, and gemv_q8_big's OUTPUT is NOT yet
+parity-verified at M=K=8192.
+
+**Also logged (coordinator question):** the 14:05–14:07 stub_runner faults
+(pids 207419/207421/207558/207561) are NOT intended probes — they were my
+intermediate sentinel implementation loading `s[4:5]` from **kernarg+1024**
+(s_load offsets apply to the kernarg base, not the loaded pointer), giving
+a garbage sentinel address whose store faulted just past the arena. Fixed
+in 91e2030 by moving the +1024 displacement into the store's 13-bit off
+field; post-fix runs are fault-free (E11 below).
