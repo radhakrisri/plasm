@@ -95,7 +95,7 @@ times (256 - 64) db 0
     R11_GLOBAL_LOAD_SADDR_B64 18, 13, 6             ; v[18:19] = qw0
     R11_GLOBAL_LOAD_SADDR_U16 23, 12, 18            ; v23 = dw1   (f16)
     R11_GLOBAL_LOAD_SADDR_B64 20, 13, 18            ; v[20:21] = qw1
-    R11_S_WAITCNT_LGKM   0
+    R11_S_WAITCNT_VM     0                    ; global loads count on VMcnt, not LGKMcnt
 
     Q8_DP4A8             1, 15, 18                  ; accA += dw0*dx*dot8(qw0,qx)
     Q8_DP4A8             2, 23, 20                  ; accB += dw1*dx*dot8(qw1,qx)
