@@ -61,9 +61,11 @@ GPU lock, secrets.>
 
 - **Commit SHAs** of every milestone commit.
 - **Test summary with skip count** — e.g. `Ran 244 tests ... OK (skipped=14)`
-  — plus, for anything touching `tests/gfx1151/`, the output of
-  `scripts/ci/no_skip_gate.py` showing `skipped=0` (skips there are CI
-  failures by design; the LLVM_MC lesson).
+  — plus, for anything touching `tests/gfx1151/` (toolchain/golden, gated by
+  the offline job) or `tests/gfx1151_hw/` (hardware: /dev/kfd and/or the
+  model, gated by the CI gpu job under `flock /srv/plasm/gpu.lock`), the
+  output of `scripts/ci/no_skip_gate.py` for **both** packages showing
+  `skipped=0` (skips there are CI failures by design; the LLVM_MC lesson).
 - **CI run link** for the PR head (green, including `ci-ok`), or an explicit
   statement of why CI could not run.
 - **Measurements**, if the task is a benchmark or roofline: the numbers, the
