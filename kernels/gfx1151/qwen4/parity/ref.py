@@ -198,6 +198,25 @@ def ref_gemv_q8_0(W, xq8_1, M, K):
     return y
 
 
+def ref_gemv_q4_k(W, xq8_1, M, K):
+    """y[m] = sum_k dequant(W_q4_k)[m,k] * dequant(xq8_1)[k], f64 accumulation.
+
+    W: bytes, M rows x K elements of Q4_K (row = K//256 * 144 bytes, K
+    contiguous per row — the expert-slice layout of blk.N.ffn_*_exps).
+    xq8_1: Q8_1 activation buffer for K elements.
+    Returns a list of M floats.
+    """
+    if K % 256 != 0:
+        raise ValueError("K must be a multiple of 256 (Q4_K super-block)")
+    row_bytes = K // 256 * 144
+    x = dequant_x_q8_1(xq8_1, K)
+    y = []
+    for m in range(M):
+        w = dequant_q4_k_row(W[m * row_bytes:(m + 1) * row_bytes])
+        y.append(sum(wv * xv for wv, xv in zip(w, x)))
+    return y
+
+
 def max_rel_err(got, want):
     """Max relative error |g-w|/max(|w|,1) over corresponding elements."""
     worst = 0.0
