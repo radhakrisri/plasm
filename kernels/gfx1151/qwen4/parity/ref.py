@@ -184,6 +184,59 @@ def dequant_q4_k_row(data):
 
 
 # ---------------------------------------------------------------------------
+# Q5_K weight dequantization (K-quant super-block, 5-bit)
+# ---------------------------------------------------------------------------
+
+def dequant_q5_k_row(data):
+    """Dequantize one or more Q5_K super-blocks (176 B each, 256 elems).
+
+    data: bytes whose length is a multiple of 176.  Returns a list of
+    floats (256 per super-block), computed in f64 with the same formula
+    ggml evaluates in f32.
+
+    Layout from the pinned ggml source (block_q5_K in ggml-common.h and
+    dequantize_row_q5_K in ggml-quants.c, commit
+    1579b02545274244eb159d204218d8dfab37baf0) — NEVER hand-decoded:
+
+        +0   f16 d, +2 f16 dmin, +4..+16 scales[12] (6-bit, packed as
+             Q4_K), +16..+48 qh[32] (the 5th bit), +48..+176 qs[128]
+             (low 4 bits).  NOTE: qh comes BEFORE qs in the C struct.
+
+    Per 64-element chunk c (qs bytes 32c..32c+31, l = 0..31):
+        low  element 64c+l    : q = (qs[l] & 0xF) | ((qh[l] & (1<<2c)) ? 16 : 0)
+        high element 64c+32+l : q = (qs[l] >> 4)  | ((qh[l] & (2<<2c)) ? 16 : 0)
+        w = (d*sc)*q - (dmin*m), sc/m via _get_scale_min_k4(2c / 2c+1)
+
+    Mirrors dequantize_row_q5_K; pinned against real model bytes by
+    tests/gfx1151/test_q5k_dequant_golden.py.
+    """
+    if len(data) % 176 != 0:
+        raise ValueError("Q5_K data must be a multiple of 176 bytes")
+    out = []
+    for base in range(0, len(data), 176):
+        d = f16_to_f32(data[base:base + 2])
+        dmin = f16_to_f32(data[base + 2:base + 4])
+        scales = data[base + 4:base + 16]
+        qh = data[base + 16:base + 48]
+        qs = data[base + 48:base + 176]
+        j = 0
+        for chunk in range(4):
+            sc1, m1 = _get_scale_min_k4(j, scales)
+            sc2, m2 = _get_scale_min_k4(j + 1, scales)
+            d1, mm1 = d * sc1, dmin * m1
+            d2, mm2 = d * sc2, dmin * m2
+            u1, u2 = 1 << (2 * chunk), 2 << (2 * chunk)
+            q = qs[chunk * 32:chunk * 32 + 32]
+            h = qh[0:32]
+            for l in range(32):
+                out.append(d1 * ((q[l] & 0xF) + (16 if h[l] & u1 else 0)) - mm1)
+            for l in range(32):
+                out.append(d2 * ((q[l] >> 4) + (16 if h[l] & u2 else 0)) - mm2)
+            j += 2
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Reference GEMV: Q8_0 weights x Q8_1 activations
 # ---------------------------------------------------------------------------
 
@@ -225,6 +278,25 @@ def ref_gemv_q4_k(W, xq8_1, M, K):
     y = []
     for m in range(M):
         w = dequant_q4_k_row(W[m * row_bytes:(m + 1) * row_bytes])
+        y.append(sum(wv * xv for wv, xv in zip(w, x)))
+    return y
+
+
+def ref_gemv_q5_k(W, xq8_1, M, K):
+    """y[m] = sum_k dequant(W_q5_k)[m,k] * dequant(xq8_1)[k], f64 accumulation.
+
+    W: bytes, M rows x K elements of Q5_K (row = K//256 * 176 bytes, K
+    contiguous per row — the expert-slice layout of blk.N.ffn_*_exps).
+    xq8_1: Q8_1 activation buffer for K elements.
+    Returns a list of M floats.
+    """
+    if K % 256 != 0:
+        raise ValueError("K must be a multiple of 256 (Q5_K super-block)")
+    row_bytes = K // 256 * 176
+    x = dequant_x_q8_1(xq8_1, K)
+    y = []
+    for m in range(M):
+        w = dequant_q5_k_row(W[m * row_bytes:(m + 1) * row_bytes])
         y.append(sum(wv * xv for wv, xv in zip(w, x)))
     return y
 
