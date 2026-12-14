@@ -119,6 +119,12 @@ see §4.5.)
 > VOPD surviving unchanged is notable: gfx12 kept the RDNA3-era dual-issue
 > encoding, so the dflash2 fast kernels' dual-FMAC paths port at the encoding
 > level (subject to S5's wave/barrier redesign).
+>
+> **Hazard (F4/M2):** llvm-mc gfx1151 rejects a VOPD pair whose two src0
+> operands share a VGPR bank ("src0 operands must use different VGPR
+> banks"; gfx1201's llvm-mc accepts it) — renumber registers so the two
+> src0s land in different banks, or split into two single VALU ops.
+> Pinned in tests/gfx1151/test_rdna35_encodings.py.
 
 ### 4.2 Waitcnt model — ABSENT on gfx11, hardware design difference
 
