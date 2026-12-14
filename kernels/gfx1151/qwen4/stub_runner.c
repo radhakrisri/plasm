@@ -10,7 +10,7 @@
  *                cached  — allocate the arena without KFD_MEM_UNCACHED
  *                          (cached GTT CPU mapping; GPU side unchanged);
  *                onescr  — every dispatch's kernarg scratch_ptr points at
- *                          the SAME 1 KiB region (F5a E6: discriminates
+ *                          the SAME scratch region (F5a E6: discriminates
  *                          scratch page-spread/TLB from store latency);
  *                          implies nocheck (tags would overwrite).
  *   graph.bin    one decode step's dispatch sequence, written by
@@ -31,18 +31,26 @@
  * Each dispatch d (global index across steps) gets:
  *   - a 16-byte kernarg slot {u64 scratch_ptr, u32 tag, u32 pad},
  *     tag = 0x51000000 + d (unique per dispatch);
- *   - a 1 KiB scratch region, pre-zeroed through the CPU mapping.
- * k_touch stores scratch[tid] = tag for tid < block_x in workgroup 0 only
- * (a plain store, so the value is idempotent), so after the per-step kfd_sync
- * the host expects exactly tag(d) in the first block_x dwords of scratch(d)
- * and 0 elsewhere.
+ *   - a 2 KiB scratch region, PRE-POISONED (0xDEADBEEF) through the CPU
+ *     mapping so an unwritten dword is distinguishable from a zero.
+ * k_touch stores scratch[tid] = tag for tid < block_x in workgroup 0 only,
+ * and stores workgroup_id_x (== 0 for the only writer) into the sentinel
+ * dword at byte 1024 (dword 256, past any block_x <= 256 thread region).
+ * After the per-step kfd_sync the host checks all three, which makes the
+ * verify NON-VACUOUS (F5a E11):
+ *   - scratch[tid] == tag(d)      for tid < block_x
+ *   - scratch[tid] == POISON      for block_x <= tid < 256 (untouched)
+ *   - scratch[256] == 0           (sentinel: only workgroup 0 may write it;
+ *                                  a broken guard leaves poison -> fail,
+ *                                  an all-workgroup guard leaves a nonzero
+ *                                  workgroup id -> fail)
  *
  * Arena: one kfd_alloc(KFD_ALLOC_GTT_EXEC) (GTT|WRITABLE|PUBLIC|COHERENT|
  * UNCACHED|EXECUTABLE = 0xE6000002). kfd_alloc mmaps the GPU VA as a CPU
  * pointer (MAP_FIXED at the same VA), so the host reads/writes it directly.
  *   +0x0000000            code blob (k_touch: descriptor at +0, entry +256)
  *   +0x0010000 (KA_OFF)   kernarg region: D x 16 B slots, D = ndisp*n_sites
- *   align64K(KA_OFF+D*16) scratch region: D x 1024 B
+ *   align64K(KA_OFF+D*16) scratch region: D x 2048 B
  *
  * Exit codes: 0 pass; 1 usage; 2 open/read; 3 kfd_init; 4 kfd_alloc;
  *             5 kfd_enqueue/kfd_sync failure; 6 verify mismatch;
@@ -55,7 +63,9 @@ typedef long          i64;
 
 #define GRAPH_MAGIC   0x46344831u   /* 'F4H1' */
 #define KA_OFF        0x00010000u   /* kernarg region offset in arena */
-#define SCRATCH_PER   1024u         /* bytes of scratch per dispatch  */
+#define SCRATCH_PER   2048u         /* bytes of scratch per dispatch      */
+#define SCRATCH_POISON 0xDEADBEEFu  /* pre-fill value for unwritten dwords */
+#define SENTINEL_DW   256u          /* dword index of the guard sentinel   */
 #define MAX_SITES     16384u        /* graph.bin site-record limit    */
 #define MAX_STEPS     1024u         /* ndisp limit (keeps arena < ~1.2 GiB) */
 
@@ -299,13 +309,15 @@ void run_main(int argc, char **argv)
             dst[i] = blob[i];
     }
 
-    /* -- zero the scratch region (CPU mapping of the GTT VA) -- */
+    /* -- poison the scratch region (CPU mapping of the GTT VA) so that an
+     * unwritten dword fails verify instead of looking like a zero -- */
     scr_va = arena + scr_off;
     {
         u64 *z = (u64 *)scr_va;
         u64 nq = scr_bytes / 8;
+        u64 p64 = (u64)SCRATCH_POISON | ((u64)SCRATCH_POISON << 32);
         for (i = 0; i < nq; i++)
-            z[i] = 0;
+            z[i] = p64;
     }
 
     /* -- fill kernarg slots -- */
@@ -355,7 +367,12 @@ void run_main(int argc, char **argv)
     }
     med_ns = step_ns[ndisp / 2];
 
-    /* -- verify: scratch(d)[tid] == tag(d) for tid < block_x, else 0 -- */
+    /* -- verify (non-vacuous, F5a E11): scratch(d)[tid] == tag(d) for
+     * tid < block_x, POISON for block_x <= tid < 256, and the sentinel
+     * dword (byte 1024) == 0: only workgroup 0 stores, and it stores its
+     * own workgroup_id_x (0) there.  A guard that admits every workgroup
+     * leaves a nonzero id (or poison, for the pre-F5a kernel that never
+     * wrote the sentinel); a guard that admits none leaves poison. -- */
     if (nocheck)
         goto report;
     for (d = 0; d < D; d++) {
@@ -378,14 +395,26 @@ void run_main(int argc, char **argv)
             }
         }
         for (; i < 256; i++) {
-            if (scr[i] != 0) {
-                out("stub_runner: stale nonzero at dispatch ");
-                put_num(d);
-                out(" tid ");
+            if (scr[i] != SCRATCH_POISON) {
+                out("stub_runner: unexpected scratch[dword ");
                 put_num(i);
+                out("] at dispatch ");
+                put_num(d);
+                out(": got ");
+                put_num(scr[i]);
+                out(" want poison ");
+                put_num(SCRATCH_POISON);
                 out("\n");
                 fail(6);
             }
+        }
+        if (scr[SENTINEL_DW] != 0) {
+            out("stub_runner: guard sentinel at dispatch ");
+            put_num(d);
+            out(": got ");
+            put_num(scr[SENTINEL_DW]);
+            out(" want 0 (only workgroup 0 may store scratch[256])\n");
+            fail(6);
         }
     }
 
