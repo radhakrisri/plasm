@@ -126,6 +126,14 @@ see §4.5.)
 > src0s land in different banks, or split into two single VALU ops.
 > Pinned in tests/gfx1151/test_rdna35_encodings.py.
 
+> **Hazard (F4/M3) — MUBUF offsets are 13-bit signed (-4096..4095).**
+> llvm-mc gfx1151 rejects `offset:4096`/`offset:-4097` ("expected a 13-bit
+> signed offset"); the R11 macros used to mask with `& 0x1FFF`, so an
+> out-of-range offset was **silently truncated** (the k_delta128 `+8192`
+> K load read the wrong address).  `_R11_GLOAD/_R11_GSTORE/_R11_GLOAD_SADDR/
+> _R11_GSTORE_SADDR` now `%error` at assemble time; negative + boundary +
+> failure cases pinned in `TestR11MUBUFOffsetGuard`.
+
 ### 4.2 Waitcnt model — ABSENT on gfx11, hardware design difference
 
 gfx12 splits the counter model; gfx11 has the single legacy `s_waitcnt`.

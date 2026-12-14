@@ -60,6 +60,22 @@ def nasm_assemble(body: str) -> bytes:
         return out.read_bytes()
 
 
+def nasm_assemble_must_fail(body: str) -> str:
+    """Assert that `body` FAILS to assemble; return nasm stderr."""
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td) / "case.asm"
+        out = Path(td) / "case.bin"
+        src.write_text(f'%include "{INCLUDE}"\n' + body, encoding="ascii")
+        proc = subprocess.run(
+            ["nasm", "-f", "bin", "-o", str(out), str(src)],
+            capture_output=True, text=True,
+        )
+        if proc.returncode == 0:
+            raise AssertionError(
+                f"nasm unexpectedly SUCCEEDED for:\n{body}")
+        return proc.stderr
+
+
 _ENC_RE = re.compile(r";\s*encoding:\s*\[?((?:0x[0-9a-fA-F]{2},?\s*)+)\]?")
 
 
@@ -688,6 +704,37 @@ class TestRdna35Gfx11Encodings(unittest.TestCase):
                 gran_s = struct.unpack_from("<I", stub, 0x30)[0] & 0x3F
                 self.assertEqual(gran_n, gran_s)
                 self.assertEqual(gran_n, (vgpr - 1) // 8)
+
+
+class TestR11MUBUFOffsetGuard(unittest.TestCase):
+    """MUBUF offset fields are 13-bit signed.  llvm-mc (gfx1151) rejects
+    offset:4096/-4097 with 'expected a 13-bit signed offset' and accepts
+    4095/-4096, so the R11 global macros %error at assemble time instead of
+    silently truncating via & 0x1FFF (the bug that broke the k_delta128
+    +8192 K load: E73/E75, docs/gfx1151/isa-delta.md hazard note)."""
+
+    @unittest.skipUnless(toolchain_available(), "nasm/llvm-mc not available")
+    def test_boundary_offsets_assemble(self):
+        b = nasm_assemble("    R11_GLOBAL_LOAD_SADDR_B32 1, 20, 24, 4095\n"
+                          "    R11_GLOBAL_LOAD_SADDR_B32 1, 20, 24, -4096\n")
+        self.assertEqual(len(b), 16)  # two 8-byte instructions
+
+    @unittest.skipUnless(toolchain_available(), "nasm/llvm-mc not available")
+    def test_out_of_range_offsets_fail_to_assemble(self):
+        # nasm_assemble_must_fail raises if nasm unexpectedly succeeds and
+        # returns stderr otherwise; assert the guard's own message fired.
+        for off in (4096, 8192, -4097):
+            err = nasm_assemble_must_fail(
+                f"    R11_GLOBAL_LOAD_SADDR_B32 1, 20, 24, {off}\n")
+            self.assertIn("out of signed 13-bit range", err,
+                          msg=f"off={off}: wrong nasm error: {err}")
+        # the store path and the classic (non-SADDR) form are guarded too
+        err = nasm_assemble_must_fail(
+            "    R11_GLOBAL_STORE_SADDR_B32 20, 11, 24, 8192\n")
+        self.assertIn("out of signed 13-bit range", err)
+        err = nasm_assemble_must_fail(
+            "    R11_GLOBAL_LOAD_B32 1, 20, 8192\n")
+        self.assertIn("out of signed 13-bit range", err)
 
 
 if __name__ == "__main__":

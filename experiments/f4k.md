@@ -468,3 +468,16 @@ the only safe path.
   max abs err **4.4e-8**, out Q8_1-normalized err **0.33** (= 0.5 LSB of
   the block scale, exactly the quantization floor) on ALL 32 heads.
   `no_skip_gate.py --package tests/gfx1151_hw`: ran=10 skipped=0 PASS.
+- **E75 (MUBUF offset guard, coordinator directive 1):** llvm-mc gfx1151
+  confirms the MUBUF offset field is 13-bit signed (offset:4095/-4096
+  encode; 4096/-4097 -> "expected a 13-bit signed offset"). The four R11
+  primitives (_R11_GLOAD/_R11_GSTORE/_R11_GLOAD_SADDR/_R11_GSTORE_SADDR)
+  now %error at assemble time outside -4096..4095 instead of silently
+  masking &0x1FFF (the E73 truncation). New TestR11MUBUFOffsetGuard:
+  boundary offsets assemble, 4096/8192/-4097 fail with the guard message
+  on load-SADDR, store-SADDR, and classic-load forms. 26 tests OK;
+  no-skip gate ran=63 PASS; all 5 kernels still build (the "5 errors"
+  scare was `-Werror` in the echoed nasm command line). Note: the first
+  draft of the test inverted the helper contract (assertRaises around a
+  helper that already raises on unexpected success) - fixed to call the
+  helper directly and assert on its stderr.

@@ -144,11 +144,17 @@
 
 ; internal: shared load/store cores (off form: resource field = S_NULL)
 %macro _R11_GLOAD 4            ; vdst, vaddr (pair base), off, opbase
+%if ((%3) < -4096) | ((%3) > 4095)
+%error "R11 MUBUF offset %3 out of signed 13-bit range (-4096..4095); split the access or use a second SGPR pointer"
+%endif
     dd (0xDC000000 | ((%4) << 16) | ((%3) & 0x1FFF))
     dd ((((%1) & 0xFF) << 24) | (S_NULL << 16) | ((%2) & 0xFF))
 %endmacro
 
 %macro _R11_GSTORE 4           ; vaddr (pair base), vdata, off, opbase
+%if ((%3) < -4096) | ((%3) > 4095)
+%error "R11 MUBUF offset %3 out of signed 13-bit range (-4096..4095); split the access or use a second SGPR pointer"
+%endif
     dd (0xDC000000 | ((%4) << 16) | ((%3) & 0x1FFF))
     dd ((S_NULL << 16) | (((%2) & 0xFF) << 8) | ((%1) & 0xFF))
 %endmacro
@@ -222,11 +228,17 @@
 
 ; internal: shared load/store cores (saddr form)
 %macro _R11_GLOAD_SADDR 5       ; vdst, voffset, saddr, off, opbase
+%if ((%4) < -4096) | ((%4) > 4095)
+%error "R11 MUBUF offset %4 out of signed 13-bit range (-4096..4095); split the access or use a second SGPR pointer"
+%endif
     dd (0xDC000000 | ((%5) << 16) | ((%4) & 0x1FFF))
     dd ((((%1) & 0xFF) << 24) | (((%3) & 0xFF) << 16) | ((%2) & 0xFF))
 %endmacro
 
 %macro _R11_GSTORE_SADDR 5      ; voffset, vdata, saddr, off, opbase
+%if ((%4) < -4096) | ((%4) > 4095)
+%error "R11 MUBUF offset %4 out of signed 13-bit range (-4096..4095); split the access or use a second SGPR pointer"
+%endif
     dd (0xDC000000 | ((%5) << 16) | ((%4) & 0x1FFF))
     dd (((%3) & 0xFF) << 16) | (((%2) & 0xFF) << 8) | ((%1) & 0xFF)
 %endmacro
