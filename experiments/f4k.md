@@ -341,3 +341,22 @@ from the header + prologue alone) was substantially wrong (the real kernel uses 
 shared `.do_norm_rope`, an LDS round-trip for the RoPE pair, and a second
 barrier). Reading the original verbatim in bounded `sed` chunks before porting is
 the only safe path.
+
+## M0 (resume #2, dispatch ctx_68411a367f54) — merge integration, suite green, PR
+
+- **E55:** `git merge origin/gfx1151-integration` (head `b8909d3`, F4-host #46)
+  into `radhakrisri/f4-kernels` @ `72155dc` — CLEAN, no conflicts (merge commit
+  `73ae2d5`). The 17cb364 k_run pread fix and k_run/run_case code are untouched.
+- **E56:** deleted untracked scratch `kernels/gfx1151/qwen4/dbg/` (single file
+  `k_dbg_run.asm`, header says "SCRATCH instrumented runner (untracked, not for
+  merge)"; nothing needed it — all its findings were logged in M2.1–M2.3).
+- **E57 (strix-2):** `python3 -m unittest discover -s tests` before building
+  kernels → Ran 287, OK (skipped=6): the gfx1151 parity classes skip when
+  `k_run`/`*.bin` are absent.
+- **E58 (strix-2):** `make -C kernels/gfx1151/qwen4 all` then `make ... kernels`
+  (nasm 3.01) → k_run + k_rmsnorm.bin + k_qk_norm_rope.bin built.
+- **E59 (strix-2):** full suite `flock /srv/plasm/gpu.lock timeout 900
+  python3 -m unittest discover -s tests` → **Ran 293 tests, OK
+  (skipped=4)** — the 4 skips are outside tests/gfx1151.
+- **E60 (strix-2):** `python3 scripts/ci/no_skip_gate.py --package tests/gfx1151`
+  → **ran=58 skipped=0 failures=0 errors=0 / PASS (0 skips)**.
