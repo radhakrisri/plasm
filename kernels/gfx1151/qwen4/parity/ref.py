@@ -140,3 +140,133 @@ def max_rel_err(got, want):
         if e > worst:
             worst = e
     return worst
+
+
+# ---------------------------------------------------------------------------
+# Grouped RMSNorm (CPU mirror of the k_hc_norm / k_rmsnorm contract)
+# ---------------------------------------------------------------------------
+
+def ref_grouped_rmsnorm(x, w, dim, eps, n_groups):
+    """out[g*dim+i] = x[g*dim+i] * rsq(sum_j x[g*dim+j]^2 / dim + eps) * w[...]
+
+    Mirrors the gfx1201 k_hc_norm kernel contract ported to gfx1151
+    (k_rmsnorm): each workgroup (group g) normalizes the `dim` contiguous
+    elements of x at g*dim; the norm weight slice for group g starts at
+    (g & 3) * dim (4 weight sets, as in Qwen4 hyper-connection norms).
+    Accumulates in f64; x and w are lists of floats of length
+    n_groups*dim and (g_max&3)*dim+dim respectively.
+    """
+    import math
+    if len(x) < n_groups * dim:
+        raise ValueError("x too short")
+    out = []
+    for g in range(n_groups):
+        xs = x[g * dim:(g + 1) * dim]
+        mean_sq = sum(v * v for v in xs) / dim
+        scale = 1.0 / math.sqrt(mean_sq + eps)
+        wbase = (g & 3) * dim
+        ws = w[wbase:wbase + dim]
+        out.extend(xs[i] * scale * ws[i] for i in range(dim))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# QK RMSNorm + partial NeoX RoPE + gate split + KV-cache store
+# (CPU mirror of the k_qk_norm_rope contract)
+# ---------------------------------------------------------------------------
+
+def ref_rmsnorm_row(x, w, eps):
+    """out[i] = x[i] * rsq(sum_j x[j]^2 / n + eps) * w[i], f64 accumulation.
+
+    Single-row RMSNorm over `n = len(x)` contiguous elements with a full
+    (unsliced) weight vector `w` of the same length - the per-head norm done
+    by k_qk_norm_rope (as opposed to ref_grouped_rmsnorm's (g&3) weight
+    slicing for the hyper-connection norms).
+    """
+    import math
+    n = len(x)
+    if len(w) < n:
+        raise ValueError("w too short")
+    mean_sq = sum(v * v for v in x) / n
+    scale = 1.0 / math.sqrt(mean_sq + eps)
+    return [x[i] * scale * w[i] for i in range(n)]
+
+
+def ref_partial_rope(y, pos, log2_theta, head_dim, rope_half):
+    """NeoX partial RoPE on the first 2*rope_half dims of `y` (length head_dim).
+
+    Mirrors k_qk_norm_rope's angle formula exactly:
+        angle_i = pos * 2**((-i / rope_half) * log2_theta)   [radians]
+               = pos * theta**(-i / rope_half)
+    with pair (i, i + rope_half) for i in 0..rope_half-1:
+        out[i]           = y[i]*cos(angle)       - y[i+half]*sin(angle)
+        out[i + rope_half] = y[i]*sin(angle) + y[i+half]*cos(angle)
+    Dims >= 2*rope_half pass through untouched.  `log2_theta` is the SAME f32
+    value handed to the kernel in the kernarg (f32(math.log2(theta))), so the
+    reference and the kernel agree on the frequency by construction; only f32
+    vs f64 arithmetic and the v_exp/v_cos/v_sin approximations differ.
+    Accumulates in f64.
+    """
+    import math
+    if len(y) < head_dim:
+        raise ValueError("y too short")
+    out = list(y[:head_dim])
+    for i in range(rope_half):
+        angle = pos * (2.0 ** ((-i / rope_half) * log2_theta))
+        c = math.cos(angle)
+        s = math.sin(angle)
+        x0 = y[i]
+        x1 = y[i + rope_half]
+        out[i] = x0 * c - x1 * s
+        out[i + rope_half] = x0 * s + x1 * c
+    return out
+
+
+def ref_qk_norm_rope(qcur_full, k_in, v_in, q_norm, k_norm, pos,
+                     eps=1e-6, log2_theta=None, theta=1e7,
+                     n_q_heads=16, n_kv_heads=2, head_dim=256,
+                     rope_half=32):
+    """Full k_qk_norm_rope contract (B=1), CPU mirror, f64 accumulation.
+
+    Layout (matches the kernel header):
+      qcur_full: n_q_heads * 2 * head_dim floats.  Per head h the 512 floats
+        are [Q(0..255), gate(256..511)] - the kernel splits them back out.
+      k_in, v_in: n_kv_heads * head_dim floats each.
+      q_norm, k_norm: head_dim floats each (real attn_q/attn_k_norm weights).
+      pos: int token position = the KV-cache row written.
+
+    Per Q head h:
+      gate_out[h, :] = qcur_full[h, head_dim:]        (gate passes through)
+      Q_out[h, :]    = partial_rope(rmsnorm(qcur_full[h, :head_dim], q_norm))
+    Per KV head kvh:
+      v_cache[kvh, :] = v_in[kvh, :]                  (V copies to cache)
+      k_cache[kvh, :] = partial_rope(rmsnorm(k_in[kvh, :], k_norm))
+
+    Returns (q_out, gate_out, k_cache, v_cache); q_out/gate_out are
+    n_q_heads*head_dim floats, k_cache/v_cache are n_kv_heads*head_dim floats
+    (the single [pos] row).
+    """
+    if log2_theta is None:
+        import math
+        log2_theta = f32(math.log2(theta))
+    q_out, gate_out = [], []
+    for h in range(n_q_heads):
+        row = qcur_full[h * 2 * head_dim:(h + 1) * 2 * head_dim]
+        if len(row) < 2 * head_dim:
+            raise ValueError("qcur_full too short")
+        q, gate = row[:head_dim], row[head_dim:]
+        gate_out.extend(gate)
+        normed = ref_rmsnorm_row(q, q_norm, eps)
+        q_out.extend(ref_partial_rope(normed, pos, log2_theta,
+                                      head_dim, rope_half))
+    k_cache, v_cache = [], []
+    for kvh in range(n_kv_heads):
+        krow = k_in[kvh * head_dim:(kvh + 1) * head_dim]
+        vrow = v_in[kvh * head_dim:(kvh + 1) * head_dim]
+        if len(krow) < head_dim or len(vrow) < head_dim:
+            raise ValueError("k_in/v_in too short")
+        v_cache.extend(vrow)
+        normed = ref_rmsnorm_row(krow, k_norm, eps)
+        k_cache.extend(ref_partial_rope(normed, pos, log2_theta,
+                                        head_dim, rope_half))
+    return q_out, gate_out, k_cache, v_cache
