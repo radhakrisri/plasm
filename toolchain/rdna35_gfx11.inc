@@ -272,6 +272,17 @@
 ; The formula below produces exactly that for vgprs that are multiples of 8
 ; ((vgprs-1)/8: 24 VGPRs -> 2).  RSRC2 = 0x4 | rsrc2_extra (0x80 is the bit
 ; the hardware-verified k_smoke / gfx12 descriptors use).
+;
+; RSRC1 upper bits 0xE0AF0000 are the gfx1151 value the ROCm toolchain emits
+; (measured on strix-1, ROCm LLVM 24; golden test
+; tests/gfx1151/test_rdna35_encodings.py::test_kernel_descriptor_*):
+;   - clang linked HSACO descriptor (k.kd / k2.kd): 0xE0AF0000 (invariant)
+;   - llvm-mc .amdhsa_kernel stub:                  0xE0AC0000 (invariant)
+; They agree on bits [31:29]=0b111, [23:20]=0xA, [19:18]=0b11; clang alone
+; also sets [17:16].  The previous 0xE00F0000 was missing [23:20]=0xA, which
+; both tools set; the macro now matches clang (the shipping toolchain, whose
+; output is hardware-verified in the field).  rsrc1[5:0] = (vgprs-1)/8 is
+; verified against llvm-mc (vgpr 9->1, 24->2, 32->3).
 ; ============================================================================
 %macro R11_KERNEL_DESC 6
     dd (%3)                                 ; +0x00: group_segment_fixed_size (LDS)
@@ -280,8 +291,8 @@
     dd 0                                    ; +0x0C: reserved
     dq (%1)                                 ; +0x10: kernel_code_entry_byte_offset
     times 20 db 0                           ; +0x18..+0x2B: reserved
-    dd 0x00000010                           ; +0x2C: compute_pgm_rsrc3
-    dd (0xE00F0000 | (((%4) - 1) / 8))      ; +0x30: compute_pgm_rsrc1
+    dd 0x00000010                           ; +0x2C: compute_pgm_rsrc3 (clang k.kd=0x10; llvm-mc stub=0)
+    dd (0xE0AF0000 | (((%4) - 1) / 8))      ; +0x30: compute_pgm_rsrc1 (clang gfx1151 value)
     dd (0x00000004 | (%6))                  ; +0x34: compute_pgm_rsrc2
     dw 0x0408                               ; +0x38: kernel_code_properties (kernarg+wave32)
     times 6 db 0                            ; +0x3A..+0x3F: reserved

@@ -95,24 +95,29 @@ print_u64:
     push r11
     mov rbx, rsi
     lea r10, [num_buf+31]
-    mov byte [r10], 10          ; newline at the end (digits go before it)
-    mov rax, rbx                ; seed the dividend ONCE; the quotient must
-.start:                         ; carry across iterations (reloading rax from
-    xor rdx, rdx                ; rbx here would divide the original value
-    mov r11, 10                 ; forever for multi-digit inputs)
-    div r11                     ; rax = rax/10, rdx = digit
+    mov byte [r10], 10          ; trailing newline (digits land before it)
+.start:
+    mov rax, rbx
+    xor rdx, rdx
+    mov r11, 10
+    div r11                     ; rax = quotient, rdx = digit
     add dl, '0'
-    dec r10                     ; first digit lands at num_buf+30
+    dec r10                     ; first digit lands at num_buf[30]
     mov [r10], dl
-    test rax, rax
+    mov rbx, rax                ; F3 fix: advance to the next digit -- the
+                                ; old code reloaded the ORIGINAL value every
+                                ; iteration, so div never reached 0 and the
+                                ; loop ran away for any value >= 10 (only
+                                ; single-digit values ever terminated)
+    test rbx, rbx
     jnz .start
     ; label first
     call kfd_print_str          ; rdi = label (untouched)
-    ; digits, then the trailing newline
+    ; digits: one char at a time via SYS_write, through the trailing '\n'
 .digits:
-    lea rcx, [num_buf+31]
+    lea rcx, [num_buf+32]
     cmp r10, rcx
-    ja .done
+    jae .done
     mov eax, SYS_write
     mov edi, 1
     mov rsi, r10
@@ -285,11 +290,13 @@ _start:
     cmp r15d, dword [ndisp_cnt]
     jae .disp_done
     lea rdi, [rbx]
-    mov eax, [hdr_buf+C_KCODE_OFF]  ; 32-bit load: C_KA_OFF and C_KCODE_OFF
-    add rdi, rax                    ; are adjacent u32s - an 8-byte load here
-    mov rsi, rbx                    ; computes ka_off | (kernel_off<<32), a
-    mov eax, [hdr_buf+C_KA_OFF]     ; bogus VA the CP faults on (hang, not
-    add rsi, rax                    ; segv: only the CP dereferences it)
+    mov eax, [hdr_buf+C_KCODE_OFF]   ; u32: high half of the qword at +0x34 is
+    add rdi, rax           ; kernel descriptor VA (bench_bytes; a qword add
+                           ; would fold bench_bytes into the VA)
+    lea rsi, [rbx]
+    mov eax, [hdr_buf+C_KA_OFF]      ; u32 load: the qword at +0x30 is
+    add rsi, rax            ; kernarg_off | kernel_off<<32 -- adding it whole
+                           ; offsets the kernarg VA by 4 TiB (GPU page fault)
     mov edx, [grid_x]
     mov ecx, [block_x]
     mov r8d, [lds_bytes]

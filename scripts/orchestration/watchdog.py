@@ -113,6 +113,18 @@ def _git(args, cwd):
     return proc
 
 
+def _git_push(args, cwd):
+    """Push a wip/* ref. Unlike _git it keeps the global config (the gh
+    credential helper lives there) and skips hooks: a WIP snapshot must not
+    run the pre-push release gate. Refuses anything but refs/heads/wip/*."""
+    refspec = args[-1]
+    if not refspec.split(":", 1)[-1].startswith("refs/heads/wip/"):
+        raise ValueError("watchdog only pushes refs/heads/wip/*: %r" % refspec)
+    env = {k: v for k, v in os.environ.items() if k not in HOOK_ENV_KEYS}
+    return subprocess.run(["git", "-C", cwd, "push", "--no-verify"] + args,
+                          env=env, capture_output=True, text=True)
+
+
 def git_last_commit(worktree):
     """Epoch of the worktree's HEAD commit, or None."""
     if not worktree or not os.path.isdir(worktree):
@@ -366,7 +378,7 @@ def checkpoint_wip(worker, now, execute=False):
         return []
     wip_ref = "refs/heads/wip/%s" % branch
     command = ('stash=$(git -C %s stash create) && [ -n "$stash" ] && '
-               'git -C %s push origin "$stash:%s"' % (worktree, worktree, wip_ref))
+               'git -C %s push --no-verify origin "$stash:%s"' % (worktree, worktree, wip_ref))
     action = {
         "type": "wip-checkpoint", "dispatch_id": dispatch_id,
         "severity": "info", "command": command,
@@ -377,7 +389,7 @@ def checkpoint_wip(worker, now, execute=False):
         stash = _git(["stash", "create"], worktree)
         sha = stash.stdout.strip() if stash.returncode == 0 else ""
         if sha:
-            push = _git(["push", "origin", "%s:%s" % (sha, wip_ref)], worktree)
+            push = _git_push(["origin", "%s:%s" % (sha, wip_ref)], worktree)
             action["executed"] = push.returncode == 0
             if push.returncode != 0:
                 action["error"] = push.stderr.strip()
