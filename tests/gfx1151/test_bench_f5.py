@@ -64,6 +64,14 @@ class TestKernargHelpers(unittest.TestCase):
     def test_xq8_1_bytes(self):
         self.assertEqual(bench_f5.xq8_1_bytes(8192), 8192 // 32 * 40)
 
+    def test_q4_k_bytes(self):
+        # real expert geometry: 512 rows x 2048 -> 576 KiB
+        self.assertEqual(bench_f5.q4_k_bytes(512, 2048), 512 * 8 * 144)
+
+    def test_q5_k_bytes(self):
+        # real expert geometry: 512 rows x 2048 -> 704 KiB
+        self.assertEqual(bench_f5.q5_k_bytes(512, 2048), 512 * 8 * 176)
+
 
 if __name__ == "__main__":
     unittest.main()
