@@ -179,3 +179,55 @@ kernarg loads cost only ~164 µs/token (0.16 ns/WG). The remaining 26.6 ms
 executes (tgid read + branch + scratch store), yet it scales with the TOTAL
 workgroup count — counter-intuitive; isolated further in E5 (k_nostore) and
 the M2b sweep (E6).
+
+## E5 — M2b sweep: launch ≈ flat; k_touch explodes super-linearly only above ~74K WGs; the store is the culprit
+
+**Hypothesis:** with the dispatch count fixed at 1157 and workgroups per site
+swept (block_x=256), T(token) = 1157·D + total_WG·W fits a line for a
+store-free kernel (k_empty/k_load/k_nostore), isolating D (ns/dispatch) and
+W (ns/WG). k_touch should show the same slope *if* F4-host's launch-bound
+reading were right.
+
+**Command (strix-1):**
+
+    for W in 1 4 16 64 256 1024; do
+      python3 -m kernels.gfx1151.qwen4.engine.scale_graph --wgs $W --bin .../graph_s$W.bin
+      for K in k_empty k_load k_nostore k_touch; do
+        flock /srv/plasm/gpu.lock ./build/stub_runner build/graph_s$W.bin build/$K.bin 32 [nocheck]
+      done
+    done
+
+**Output (us_per_token_median; total WGs/token = 1157·W; 32 steps, median):**
+
+    W      WGs/tok   k_empty  k_load  k_nostore  k_touch
+    1        1 157      444      709        687      826
+    4        4 628      528      877        898     1026
+    16      18 512      836     1614       1014     1592
+    64      74 048      925     1758       1112     2354
+    256    296 192     1015     1787       1264     8903
+    1024  1184 768     2115     2450       2362    33836
+    real  1010 098 (mixed block) 985     1149       n/a    27785
+
+**Conclusion:**
+
+1. **Store-free kernels are launch-dominated and nearly flat:** k_empty
+   goes 444 → 2115 µs over a 1024x WG sweep (≈1.4 ns/WG marginal,
+   intercept ≈ 440 µs = 1157 dispatch packets ≈ 380 ns/dispatch incl. the
+   measurement loop). k_load/k_nostore add ≤0.4 µs/token at 1.18M WGs.
+   **Workgroup launch + dispatch packet cost is ~1–2 µs per 1000 WGs, not
+   27.5 ns/WG.** F4-host's "36M wg/s CP retirement rate" is off by ~25x.
+2. **k_touch (the F4-host stub) is pathological:** flat until ~74K WGs, then
+   super-linear — 8.9 ms at 296K WGs, 33.8 ms at 1.18M WGs, 27.8 ms at the
+   real 1.01M-WG geometry. The only difference vs k_nostore is the WG-0
+   `global_store` to a per-dispatch 1 KiB uncached-GTT scratch region. The
+   store's cost scales with the *total* workgroup count, which points at a
+   resource shared by all WGs (queue occupancy / wave residency held by the
+   storing wave, or page-spread of the scratch targets), not at the store
+   count (1157/token in every row).
+3. F4-host's two-point fit differenced k_touch at two geometries and
+   attributed the stub's own memory-behaviour artifact to the hardware
+   launch path.
+
+**Follow-up (E6):** `onescr` runner flag — all dispatches share one scratch
+region — discriminates "scratch page spread / TLB" from "store latency
+holds the wave/CU slot".
